@@ -541,6 +541,9 @@ int main(int argc, char** argv) {
   if (roots.empty()) {
     const char* home = std::getenv("HOME");
     roots.push_back(home ? home : "/tmp");
+    std::error_code ec;
+    if (std::filesystem::is_directory("/media", ec))
+      roots.push_back("/media");
   }
   // 根目录规整为绝对路径（去除末尾多余 /，保留根目录 "/"）
   for (auto& r : roots) {

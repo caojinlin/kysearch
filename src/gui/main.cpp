@@ -10,6 +10,7 @@
 #include <QFileInfo>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QProcess>
 #include <QScreen>
 #include <QTimer>
 #include <cstdio>
@@ -64,8 +65,9 @@ int main(int argc, char** argv) {
   QCommandLineOption selOpt("select-row", "搜索后选中第 N 行（0 起，配合预览截图）", "n");
   QCommandLineOption revealOpt("reveal", "在文件管理器中打开所在文件夹并选中该文件", "path");
   QCommandLineOption toggleOpt("toggle", "切换已有搜索窗口的显示/隐藏（Wayland/UKUI 快捷键绑定用）");
+  QCommandLineOption hiddenOpt("hidden", "启动时隐藏到托盘（升级热重启保持静默用）");
   p.addOptions({dbOpt, rootOpt, remoteOpt, localOpt, socketOpt, themeOpt,
-                queryOpt, shotOpt, selOpt, revealOpt, toggleOpt});
+                queryOpt, shotOpt, selOpt, revealOpt, toggleOpt, hiddenOpt});
   p.process(app);
 
   const QString guiSock = guiInstanceSocketPath();
@@ -75,6 +77,17 @@ int main(int argc, char** argv) {
     if (s.waitForConnected(300)) {
       s.write("TOGGLE\n");
       s.waitForBytesWritten(300);
+      s.disconnectFromServer();
+      return 0;
+    }
+  } else if (p.value(shotOpt).isEmpty() && !p.isSet(hiddenOpt) &&
+             p.value(queryOpt).isEmpty()) {
+    // 常规重复启动：若已有实例运行，直接唤起原窗口并退出（防托盘重复图标）
+    QLocalSocket s;
+    s.connectToServer(guiSock);
+    if (s.waitForConnected(200)) {
+      s.write("SHOW\n");
+      s.waitForBytesWritten(200);
       s.disconnectFromServer();
       return 0;
     }
@@ -96,10 +109,13 @@ int main(int argc, char** argv) {
                   : p.value(socketOpt);
   if (p.isSet(remoteOpt)) {
     mo.remote = true;
+    mo.autoDetectDaemon = false;
   } else if (p.isSet(localOpt)) {
     mo.remote = false;
+    mo.autoDetectDaemon = false;
   } else {
-    // 默认自动探测守护进程：在线则自动连入实时模式，否则降级本地快照模式
+    // 默认自动探测守护进程：在线则自动连入实时模式，否则降级本地快照模式并在后台继续探测
+    mo.autoDetectDaemon = true;
     QLocalSocket probe;
     probe.connectToServer(mo.socket);
     if (probe.waitForConnected(200)) {
@@ -114,7 +130,7 @@ int main(int argc, char** argv) {
 
   MainWindow w(mo);
 
-  // 单实例本地 socket（供 --toggle 跨进程唤醒/隐藏窗口）
+  // 单实例本地 socket（供 --toggle 唤起、SHOW 去重、postinst REEXEC 升级热重启）
   QLocalServer instanceServer;
   bool instanceListening = false;
   if (p.value(shotOpt).isEmpty()) {
@@ -126,26 +142,44 @@ int main(int argc, char** argv) {
       QLocalServer::removeServer(guiSock);
       if (instanceServer.listen(guiSock)) {
         instanceListening = true;
-        QObject::connect(&instanceServer, &QLocalServer::newConnection, &w,
-                         [&instanceServer, &w] {
-                           while (QLocalSocket* c =
-                                      instanceServer.nextPendingConnection()) {
-                             QObject::connect(c, &QLocalSocket::readyRead, &w,
-                                              [c, &w] {
-                                                const QByteArray data = c->readAll();
-                                                if (data.contains("TOGGLE"))
-                                                  w.toggleVisibility();
-                                              });
-                             QObject::connect(c, &QLocalSocket::disconnected, c,
-                                              &QLocalSocket::deleteLater);
-                           }
-                         });
+        QObject::connect(
+            &instanceServer, &QLocalServer::newConnection, &w,
+            [&instanceServer, &instanceListening, &guiSock, &w] {
+              while (QLocalSocket* c = instanceServer.nextPendingConnection()) {
+                QObject::connect(
+                    c, &QLocalSocket::readyRead, &w,
+                    [c, &instanceServer, &instanceListening, &guiSock, &w] {
+                      const QByteArray data = c->readAll();
+                      if (data.contains("REEXEC")) {
+                        const bool wasVisible = w.isVisible();
+                        instanceServer.close();
+                        QLocalServer::removeServer(guiSock);
+                        instanceListening = false;
+                        QStringList args = QCoreApplication::arguments().mid(1);
+                        args.removeAll(QStringLiteral("--hidden"));
+                        args.removeAll(QStringLiteral("--toggle"));
+                        if (!wasVisible) args.append(QStringLiteral("--hidden"));
+                        QProcess::startDetached(
+                            QCoreApplication::applicationFilePath(), args);
+                        w.requestForceQuit();
+                      } else if (data.contains("QUIT")) {
+                        w.requestForceQuit();
+                      } else if (data.contains("SHOW")) {
+                        w.showAndFocus();
+                      } else if (data.contains("TOGGLE")) {
+                        w.toggleVisibility();
+                      }
+                    });
+                QObject::connect(c, &QLocalSocket::disconnected, c,
+                                 &QLocalSocket::deleteLater);
+              }
+            });
       }
     }
   }
 
   if (!p.value(queryOpt).isEmpty()) w.setQueryForTest(p.value(queryOpt));
-  w.show();
+  if (!p.isSet(hiddenOpt)) w.show();
   if (mo.selectRow >= 0)
     w.selectRowForTest(mo.selectRow);  // 结果异步送达后应用选中
 

@@ -42,9 +42,10 @@ class MainWindow : public QMainWindow {
     QString dbPath;
     QString root;
     QString socket;
-    bool remote = false;   // 连接守护进程模式
-    int theme = 0;         // 0 跟随系统 1 浅色 2 深色
-    int selectRow = -1;    // 自动化测试：搜索后选中该行
+    bool remote = false;            // 连接守护进程模式
+    bool autoDetectDaemon = false;  // 未强制 --local/--remote：本地模式下自动探测守护进程上线
+    int theme = 0;                  // 0 跟随系统 1 浅色 2 深色
+    int selectRow = -1;             // 自动化测试：搜索后选中该行
   };
 
   explicit MainWindow(const Options& opt, QWidget* parent = nullptr);
@@ -54,7 +55,9 @@ class MainWindow : public QMainWindow {
   void setQueryForTest(const QString& text);
   bool hasResults() const { return model_ && model_->rowCount() > 0; }
   void selectRowForTest(int row);
-  void toggleVisibility();  // 单实例 --toggle 与热键共用
+  void toggleVisibility();   // 单实例 --toggle 与热键共用
+  void showAndFocus();       // 单实例 SHOW：显示并聚焦搜索框
+  void requestForceQuit();   // 单实例 QUIT / REEXEC：忽略托盘拦截直接退出
   static void RevealInFileManager(const QString& path, bool& revealed);  // --reveal 与右键共用
 
  protected:
@@ -73,6 +76,7 @@ class MainWindow : public QMainWindow {
 
  private:
   void buildUi();
+  void initRemoteConnection();  // 建立/切换到守护进程长连接
   void rebuildIndex();       // 重建索引（本地重扫 / 远程 RESCAN）
   void tryLoadDbOrScan();
   void startScan();
@@ -103,8 +107,9 @@ public:
   void showDaemonStatus();         // 守护进程状态对话框（独立 STATUS 查询）
   QString effectiveQuery() const;  // 搜索框文本 + 工具栏开关（文件夹等）合成
 
-  QTimer* reconnectTimer_ = nullptr;  // 远程模式守护进程重启期间自动重连
-  QTimer* pingTimer_ = nullptr;       // 远程模式 60s 保活 PING
+  QTimer* reconnectTimer_ = nullptr;   // 远程模式守护进程重启期间自动重连
+  QTimer* pingTimer_ = nullptr;        // 远程模式 60s 保活 PING
+  QTimer* daemonProbeTimer_ = nullptr; // 本地自动模式下探测守护进程上线并无感切换
 
   QLineEdit* searchEdit_ = nullptr;
   QToolButton* pathBtn_ = nullptr;

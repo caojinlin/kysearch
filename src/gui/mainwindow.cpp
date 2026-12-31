@@ -130,40 +130,81 @@ MainWindow::MainWindow(const Options& opt, QWidget* parent)
   setupHotkey();
   startPreviewWorker();
   if (opt_.remote) {
-    sock_ = new QLocalSocket(this);
-    connect(sock_, &QLocalSocket::connected, this,
-            &MainWindow::onRemoteConnected);
-    connect(sock_, &QLocalSocket::readyRead, this,
-            &MainWindow::onRemoteReadyRead);
-    connect(sock_, &QLocalSocket::disconnected, this,
-            &MainWindow::onRemoteDisconnected);
-    // 断线自动重连（守护进程重启/升级期间无感恢复，如设置保存后的自动重启）
-    reconnectTimer_ = new QTimer(this);
-    reconnectTimer_->setInterval(3000);
-    connect(reconnectTimer_, &QTimer::timeout, this, [this] {
-      if (shuttingDown_) return;
-      if (sock_->state() == QLocalSocket::ConnectedState) {
-        reconnectTimer_->stop();
-        return;
-      }
-      leftStatus_->setText(tr("⟳ 重连守护进程…"));
-      sock_->abort();
-      sock_->connectToServer(opt_.socket);
-    });
-    // 长连接 60s 保活 PING（防守护进程空闲超时断开）
-    pingTimer_ = new QTimer(this);
-    pingTimer_->setInterval(60000);
-    connect(pingTimer_, &QTimer::timeout, this, [this] {
-      if (shuttingDown_) return;
-      if (sock_ && sock_->state() == QLocalSocket::ConnectedState)
-        sock_->write("PING\n");
-    });
-    leftStatus_->setText(tr("⟳ 连接守护进程 %1 …").arg(opt_.socket));
-    sock_->connectToServer(opt_.socket);
-    reconnectTimer_->start();  // 首连失败也由该定时器兜底重试
+    initRemoteConnection();
   } else {
     tryLoadDbOrScan();
+    if (opt_.autoDetectDaemon) {
+      daemonProbeTimer_ = new QTimer(this);
+      daemonProbeTimer_->setInterval(5000);
+      connect(daemonProbeTimer_, &QTimer::timeout, this, [this] {
+        if (shuttingDown_ || opt_.remote) return;
+        QLocalSocket probe;
+        probe.connectToServer(opt_.socket);
+        if (!probe.waitForConnected(150)) return;
+        probe.disconnectFromServer();
+        // 守护进程已上线：无感从本地快照模式升级为守护进程实时模式
+        daemonProbeTimer_->stop();
+        ++searchGen_;
+        scanCancel_ = true;
+        if (searchThread_.joinable()) searchThread_.join();
+        if (scanThread_.joinable()) scanThread_.join();
+        index_.clear();
+        opt_.remote = true;
+        searchEdit_->setEnabled(true);
+        initRemoteConnection();
+      });
+      daemonProbeTimer_->start();
+    }
   }
+}
+
+void MainWindow::initRemoteConnection() {
+  if (sock_) return;
+  sock_ = new QLocalSocket(this);
+  connect(sock_, &QLocalSocket::connected, this,
+          &MainWindow::onRemoteConnected);
+  connect(sock_, &QLocalSocket::readyRead, this,
+          &MainWindow::onRemoteReadyRead);
+  connect(sock_, &QLocalSocket::disconnected, this,
+          &MainWindow::onRemoteDisconnected);
+  // 断线自动重连（守护进程重启/升级期间无感恢复，如设置保存后的自动重启）
+  reconnectTimer_ = new QTimer(this);
+  reconnectTimer_->setInterval(3000);
+  connect(reconnectTimer_, &QTimer::timeout, this, [this] {
+    if (shuttingDown_) return;
+    if (sock_->state() == QLocalSocket::ConnectedState) {
+      reconnectTimer_->stop();
+      return;
+    }
+    leftStatus_->setText(tr("⟳ 重连守护进程…"));
+    sock_->abort();
+    sock_->connectToServer(opt_.socket);
+  });
+  // 长连接 60s 保活 PING（防守护进程空闲超时断开）
+  pingTimer_ = new QTimer(this);
+  pingTimer_->setInterval(60000);
+  connect(pingTimer_, &QTimer::timeout, this, [this] {
+    if (shuttingDown_) return;
+    if (sock_ && sock_->state() == QLocalSocket::ConnectedState)
+      sock_->write("PING\n");
+  });
+  leftStatus_->setText(tr("⟳ 连接守护进程 %1 …").arg(opt_.socket));
+  sock_->connectToServer(opt_.socket);
+  reconnectTimer_->start();  // 首连失败也由该定时器兜底重试
+}
+
+void MainWindow::showAndFocus() {
+  show();
+  raise();
+  activateWindow();
+  searchEdit_->setFocus();
+  searchEdit_->selectAll();
+}
+
+void MainWindow::requestForceQuit() {
+  forceQuit_ = true;
+  close();
+  qApp->quit();
 }
 
 MainWindow::~MainWindow() {
@@ -1270,7 +1311,11 @@ void MainWindow::startScan() {
       if (!t.isEmpty()) scanExcludes.push_back(t.toStdString());
     }
   }
-  if (scanRoots.empty()) scanRoots.push_back(opt_.root.toStdString());
+  if (scanRoots.empty()) {
+    scanRoots.push_back(opt_.root.toStdString());
+    if (opt_.root == QDir::homePath() && QDir(QStringLiteral("/media")).exists())
+      scanRoots.push_back("/media");
+  }
   scanThread_ = std::thread([this, scanRoots = std::move(scanRoots),
                              scanExcludes = std::move(scanExcludes)] {
     kysearch::ScanOptions sopt;
@@ -1501,7 +1546,7 @@ void MainWindow::onRemoteConnected() {
   remoteLoadingMore_ = false;
   remoteFirstPagePending_ = false;
   sock_->write("STATUS\n");  // 拿后端/条目信息展示；后续查询独立解析
-  if (!effectiveQuery().isEmpty()) runRemoteSearch();
+  runRemoteSearch();         // 重连或升级为守护进程模式后立即刷新结果
 }
 
 void MainWindow::onRemoteDisconnected() {
@@ -1989,8 +2034,14 @@ void MainWindow::openSettings() {
 #else
   const auto skipEmpty = QString::SkipEmptyParts;  // focal/麒麟 Qt 5.12
 #endif
-  for (const QString& r : st.value("roots").toString().split(',', skipEmpty))
-    rootsList->addItem(r);
+  const QStringList savedRoots = st.value("roots").toString().split(',', skipEmpty);
+  if (savedRoots.isEmpty()) {
+    rootsList->addItem(QDir::homePath());
+    if (QDir(QStringLiteral("/media")).exists())
+      rootsList->addItem(QStringLiteral("/media"));
+  } else {
+    for (const QString& r : savedRoots) rootsList->addItem(r);
+  }
   connect(addRootBtn, &QPushButton::clicked, this, [&] {
     const QString d = QFileDialog::getExistingDirectory(
         &dlg, tr("选择要索引的根目录"), QDir::homePath());
