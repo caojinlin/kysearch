@@ -14,7 +14,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-VER="0.2.0"
+VER="$(sed -n 's/^project(kysearch[[:space:]]\+VERSION[[:space:]]\+\([0-9.]\+\).*/\1/p' "$ROOT/CMakeLists.txt" | head -n1)"
+VER="${VER:-0.3.0}"
 STAGE="$(mktemp -d)/kysearch"
 trap 'rm -rf "$(dirname "$STAGE")"' EXIT
 
@@ -34,7 +35,7 @@ install -m 644 "$ROOT/packaging/systemd/kysearch.service" \
   "$STAGE/usr/lib/systemd/user/"
 
 case "$ARCH" in
-  amd64) DEPS="libqt5widgets5 (>= 5.9), libqt5network5 (>= 5.9), libre2-5 | libre2-9 | libre2-10, libsqlite3-0" ;;
+  amd64) DEPS="libqt5widgets5 (>= 5.12), libqt5network5 (>= 5.12), libqt5dbus5 (>= 5.12), libx11-6, libre2-5 | libre2-9 | libre2-10 | libre2-11, libsqlite3-0" ;;
   arm64) DEPS="" ;;  # 静态交叉产物无动态依赖
 esac
 
@@ -49,13 +50,13 @@ Section: utils
 Priority: optional
 Architecture: $ARCH
 Depends: $DEPS
-Maintainer: KySearch Team <dev@example.invalid>
+Maintainer: KySearch Team <kysearch@kylin-community.org>
 Description: 麒麟快搜 —— 秒级全盘文件名搜索工具（Everything 风格）
  内存索引 + 并行扫描 + 实时监控（fanotify/inotify/对账三级降级）；
  支持即时子串/多词 AND/大小写/全字/全路径/正则(RE2)/过滤器语法
  (ext: size: dm: type: path:)/中文拼音全拼首字母/全文内容搜索(trigram)；
  含守护进程 kysearchd（systemd 用户服务）与 Qt5 图形界面。
-Homepage: https://example.invalid/kysearch
+Homepage: https://github.com/caojinlin/kysearch
 EOF
 
 OUT="$ROOT/kysearch_${VER}_${ARCH}.deb"

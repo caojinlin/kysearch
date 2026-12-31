@@ -17,7 +17,7 @@ bool has_ext(const std::string& path, const char* const* exts, size_t n) {
   size_t dot = path.find_last_of('.');
   if (dot == std::string::npos) return false;
   std::string ext = path.substr(dot + 1);
-  for (char c : ext) {
+  for (char& c : ext) {
     if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
   }
   for (size_t i = 0; i < n; ++i)

@@ -6,9 +6,14 @@
 //   SEARCH\t<flags>\t<offset>\t<limit>\t<raw>\n
 //     flags 为逗号分隔: p=路径模式 c=区分大小写 w=全字 r=正则
 //     -> OK <total>\n  (F|D)\t<size>\t<mtime>\t<path>\n ...  END\n
+//   SEARCH2\t<req_id>\t<flags>\t<sort_col>\t<sort_dir>\t<offset>\t<limit>\t<raw>\n
+//     sort_col: name|path|size|mtime|type; sort_dir: asc|desc
+//     -> OK <req_id> <total>\n  (F|D)\t<size>\t<mtime>\t<path>\n ...  END <req_id>\n
 //   RESCAN\n   -> OK（异步触发对账）
 //   STOP\n     -> OK（落盘并退出）
+#include <fcntl.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -25,6 +30,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -90,9 +96,11 @@ bool send_all(int fd, const std::string& s) {
   return true;
 }
 
-// 逐行读取（返回 false = 对端关闭/行超限）
+// 逐行读取（返回 false = 对端关闭/行超限/空闲超时/进程退出）
 constexpr size_t kMaxLine = 64 * 1024;  // 单行上限：防无换行字节流撑爆内存
+constexpr int kClientIdleTimeoutMs = 600 * 1000;  // 长连接 10 分钟无活动断开
 bool read_line(int fd, std::string& line, std::string& carry) {
+  auto last_activity = std::chrono::steady_clock::now();
   for (;;) {
     size_t nl = carry.find('\n');
     if (nl != std::string::npos) {
@@ -102,21 +110,42 @@ bool read_line(int fd, std::string& line, std::string& carry) {
       return true;
     }
     if (carry.size() > kMaxLine) return false;  // 超限断开
+    if (g_stop) return false;
+    struct pollfd pfd{ fd, POLLIN, 0 };
+    int rc = ::poll(&pfd, 1, 500);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (rc == 0) {
+      auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - last_activity)
+                         .count();
+      if (idle_ms >= kClientIdleTimeoutMs) return false;
+      continue;
+    }
+    if (pfd.revents & (POLLERR | POLLNVAL)) return false;
     char buf[4096];
     ssize_t n = ::recv(fd, buf, sizeof buf, 0);
-    if (n <= 0) return false;
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      return false;
+    }
+    last_activity = std::chrono::steady_clock::now();
     carry.append(buf, (size_t)n);
   }
 }
 
-void handle_client(int fd, kysearch::FileIndex& idx, kysearch::Monitor& mon,
-                   const std::vector<std::string>& roots,
+void handle_client(std::shared_ptr<std::atomic<int>> fd_slot,
+                   kysearch::FileIndex& idx, kysearch::Monitor& mon,
                    std::chrono::steady_clock::time_point t0
 #ifdef KYSEARCH_HAVE_SQLITE
                    ,
                    kysearch::TextIndex* text
 #endif
 ) {
+  int fd = fd_slot->load();
+  if (fd < 0) return;
   std::string carry;
   std::string line;
   while (!g_stop && read_line(fd, line, carry)) {
@@ -128,10 +157,11 @@ void handle_client(int fd, kysearch::FileIndex& idx, kysearch::Monitor& mon,
       auto up = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - t0)
                     .count();
+      const auto cur_roots = mon.current_roots();
       std::string roots_j;
-      for (size_t i = 0; i < roots.size(); ++i) {
+      for (size_t i = 0; i < cur_roots.size(); ++i) {
         if (i) roots_j += ",";
-        roots_j += roots[i];
+        roots_j += cur_roots[i];
       }
       // std::string 拼接（原固定 1024 栈缓冲会截断多根/长根且丢行尾 \n）
       std::string buf = "OK backend=";
@@ -145,6 +175,73 @@ void handle_client(int fd, kysearch::FileIndex& idx, kysearch::Monitor& mon,
     if (line == "RESCAN") {
       mon.rescan_now();
       send_all(fd, "OK\n");
+      continue;
+    }
+    if (line.rfind("SEARCH2\t", 0) == 0) {
+      // SEARCH2\t<req_id>\t<flags>\t<sort_col>\t<sort_dir>\t<offset>\t<limit>\t<raw> -> 7 段
+      std::vector<std::string> parts;
+      size_t start = 8;
+      for (int i = 0; i < 6; ++i) {  // req_id / flags / sort_col / sort_dir / offset / limit
+        size_t tab = line.find('\t', start);
+        if (tab == std::string::npos) break;
+        parts.push_back(line.substr(start, tab - start));
+        start = tab + 1;
+      }
+      parts.push_back(line.substr(start));  // raw
+      if (parts.size() < 7 || parts[0].empty()) {
+        send_all(fd, "ERR bad request\n");
+        continue;
+      }
+      const std::string& req_id = parts[0];
+      kysearch::QueryFlags flags;
+      for (char c : parts[1]) {
+        if (c == 'p') flags.match_path = true;
+        else if (c == 'c') flags.case_sensitive = true;
+        else if (c == 'w') flags.whole_word = true;
+        else if (c == 'r') flags.regex = true;
+      }
+      const bool want_sort = !parts[2].empty() && parts[2] != "relevance" &&
+                             parts[2] != "default" && parts[2] != "-";
+      kysearch::SortCol sort_col = kysearch::SortCol::Name;
+      if (parts[2] == "path") sort_col = kysearch::SortCol::Path;
+      else if (parts[2] == "size") sort_col = kysearch::SortCol::Size;
+      else if (parts[2] == "mtime") sort_col = kysearch::SortCol::Mtime;
+      else if (parts[2] == "type") sort_col = kysearch::SortCol::Type;
+      const bool asc = (parts[3] != "desc");
+      size_t offset = (size_t)std::strtoull(parts[4].c_str(), nullptr, 10);
+      size_t limit = (size_t)std::strtoull(parts[5].c_str(), nullptr, 10);
+      auto q = kysearch::parse_query(parts[6], flags);
+      std::vector<kysearch::u32> res;
+      idx.search(q, res);
+#ifdef KYSEARCH_HAVE_SQLITE
+      if (text && !q.content_terms.empty())
+        apply_content_filter(*text, q, idx, res);
+#endif
+      if (want_sort) idx.sort_entries(res, sort_col, asc);
+      std::string head = "OK " + req_id + " " + std::to_string(res.size()) + "\n";
+      if (!send_all(fd, head)) break;
+      size_t end = (limit && offset < res.size())
+                       ? offset + std::min(res.size() - offset, limit)
+                       : res.size();
+      for (size_t i = offset; i < end; ++i) {
+        kysearch::u64 sz = 0;
+        std::int64_t mt = 0;
+        kysearch::EntryType ty{};
+        std::string path;
+        if (!idx.snapshot_row(res[i], sz, mt, ty, path)) continue;
+        std::string row;
+        row.reserve(path.size() + 32);
+        row += (ty == kysearch::EntryType::File) ? 'F' : 'D';
+        row += '\t';
+        row += std::to_string((unsigned long long)sz);
+        row += '\t';
+        row += std::to_string((long long)mt);
+        row += '\t';
+        row += path;
+        row += '\n';
+        if (!send_all(fd, row)) break;
+      }
+      send_all(fd, "END " + req_id + "\n");
       continue;
     }
     if (line.rfind("SEARCH\t", 0) == 0) {
@@ -178,7 +275,9 @@ void handle_client(int fd, kysearch::FileIndex& idx, kysearch::Monitor& mon,
       char head[64];
       std::snprintf(head, sizeof head, "OK %zu\n", res.size());
       send_all(fd, head);
-      size_t end = limit ? std::min(res.size(), offset + limit) : res.size();
+      size_t end = (limit && offset < res.size())
+                       ? offset + std::min(res.size() - offset, limit)
+                       : res.size();
       for (size_t i = offset; i < end; ++i) {
         // 一次性在共享锁内取回整行（跨锁复用 entry()/opath() 引用会在
         // 并发 upsert 扩容时悬垂）
@@ -186,7 +285,7 @@ void handle_client(int fd, kysearch::FileIndex& idx, kysearch::Monitor& mon,
         std::int64_t mt = 0;
         kysearch::EntryType ty{};
         std::string path;
-        idx.snapshot_row(res[i], sz, mt, ty, path);
+        if (!idx.snapshot_row(res[i], sz, mt, ty, path)) continue;
         std::string row;
         row.reserve(path.size() + 32);
         row += (ty == kysearch::EntryType::File) ? 'F' : 'D';
@@ -209,8 +308,62 @@ void handle_client(int fd, kysearch::FileIndex& idx, kysearch::Monitor& mon,
     }
     send_all(fd, "ERR unknown command\n");
   }
-  ::close(fd);
+  int f = fd_slot->exchange(-1);
+  if (f >= 0) ::close(f);
 }  // （handle_client 结束）
+
+std::string unescape_mount_path(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '\\' && i + 3 < raw.size() &&
+        raw[i + 1] >= '0' && raw[i + 1] <= '7' &&
+        raw[i + 2] >= '0' && raw[i + 2] <= '7' &&
+        raw[i + 3] >= '0' && raw[i + 3] <= '7') {
+      int v = ((raw[i + 1] - '0') << 6) | ((raw[i + 2] - '0') << 3) |
+              (raw[i + 3] - '0');
+      out.push_back(static_cast<char>(v));
+      i += 3;
+    } else {
+      out.push_back(raw[i]);
+    }
+  }
+  return out;
+}
+
+std::set<std::string> parse_removable_mounts(const std::string& content,
+                                             const std::string& user) {
+  std::set<std::string> res;
+  if (user.empty()) return res;
+  const std::string p1 = "/media/" + user + "/";
+  const std::string p2 = "/run/media/" + user + "/";
+  std::istringstream iss(content);
+  std::string line;
+  while (std::getline(iss, line)) {
+    std::istringstream ls(line);
+    std::string dev, mp;
+    if (!(ls >> dev >> mp)) continue;
+    mp = unescape_mount_path(mp);
+    while (mp.size() > 1 && mp.back() == '/') mp.pop_back();
+    if ((mp.size() > p1.size() && mp.compare(0, p1.size(), p1) == 0) ||
+        (mp.size() > p2.size() && mp.compare(0, p2.size(), p2) == 0)) {
+      res.insert(std::move(mp));
+    }
+  }
+  return res;
+}
+
+std::string read_fd_all(int fd) {
+  ::lseek(fd, 0, SEEK_SET);
+  std::string out;
+  char buf[4096];
+  for (;;) {
+    ssize_t n = ::read(fd, buf, sizeof buf);
+    if (n <= 0) break;
+    out.append(buf, (size_t)n);
+  }
+  return out;
+}
 
 }  // namespace
 
@@ -251,9 +404,12 @@ DBusHandlerResult dbus_handle(DBusConnection* conn, DBusMessage* msg, void*) {
     dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "s", &arr);
     size_t limit = res.size() < 1000 ? res.size() : 1000;
     for (size_t i = 0; i < limit; ++i) {
-      const char* p = nullptr;
-      std::string path(g_dbus_idx->opath(res[i]));
-      p = path.c_str();
+      kysearch::u64 sz = 0;
+      std::int64_t mt = 0;
+      kysearch::EntryType ty{};
+      std::string path;
+      if (!g_dbus_idx->snapshot_row(res[i], sz, mt, ty, path)) continue;
+      const char* p = path.c_str();
       dbus_message_iter_append_basic(&arr, DBUS_TYPE_STRING, &p);
     }
     dbus_message_iter_close_container(&it, &arr);
@@ -304,6 +460,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> exclude_names;
   std::string config_path;
   bool use_dbus = false;
+  bool auto_index_removable = false;
 
   // 配置文件（key=value；命令行参数覆盖同名配置）
   auto load_config = [&](const std::string& path) {
@@ -326,6 +483,8 @@ int main(int argc, char** argv) {
       else if (k == "level") level = v;
       else if (k == "rescan-interval") rescan_interval = (unsigned)std::atoi(v.c_str());
       else if (k == "rescan-initial-delay") rescan_initial = (unsigned)std::atoi(v.c_str());
+      else if (k == "auto-index-removable")
+        auto_index_removable = (v == "true" || v == "1" || v == "yes");
     }
     return true;
   };
@@ -365,12 +524,16 @@ int main(int argc, char** argv) {
         if (!s.empty()) exclude_names.push_back(s);
     }
     else if (a == "--dbus") use_dbus = true;
+    else if (a == "--auto-index-removable") auto_index_removable = true;
     else if (a == "--quiet") quiet = true;
-    else if (a == "--config") config_path = next();
-    else if (a == "--exclude") { std::string v = next(); std::stringstream ss(v); std::string s; while (std::getline(ss, s, ',')) if (!s.empty()) exclude_names.push_back(s); }
+    else if (a == "--version" || a == "-v") {
+      std::printf("kysearchd %s\n", KYSEARCH_VERSION_STR);
+      return 0;
+    }
     else if (a == "--help" || a == "-h") {
       std::printf("kysearchd [--root PATH]... [--db P] [--socket P] [--level auto|fanotify|inotify|rescan]\n"
-                  "           [--rescan-interval S] [--rescan-initial-delay S] [--quiet]\n");
+                  "           [--rescan-interval S] [--rescan-initial-delay S] [--auto-index-removable]\n"
+                  "           [--dbus] [--quiet] [--version]\n");
       return 0;
     }
   }
@@ -378,11 +541,12 @@ int main(int argc, char** argv) {
     const char* home = std::getenv("HOME");
     roots.push_back(home ? home : "/tmp");
   }
-  // 根目录规整为绝对路径
+  // 根目录规整为绝对路径（去除末尾多余 /，保留根目录 "/"）
   for (auto& r : roots) {
     std::error_code ec;
     auto abs = std::filesystem::absolute(std::filesystem::path(r), ec);
     if (!ec) r = abs.lexically_normal().string();
+    while (r.size() > 1 && r.back() == '/') r.pop_back();
   }
 
   signal(SIGTERM, on_signal);
@@ -554,6 +718,49 @@ int main(int argc, char** argv) {
   kysearch::Monitor mon(idx, mo);
   mon.start();
 
+  // 外接存储（U盘/移动硬盘）热插拔感知线程（可选）
+  std::thread mount_thread;
+  if (auto_index_removable) {
+    std::string username;
+    if (const char* u = std::getenv("USER"); u && *u) {
+      username = u;
+    } else if (struct passwd* pw = ::getpwuid(::geteuid()); pw && pw->pw_name) {
+      username = pw->pw_name;
+    }
+    if (!username.empty()) {
+      mount_thread = std::thread([&, username] {
+        int mfd = ::open("/proc/mounts", O_RDONLY | O_CLOEXEC);
+        if (mfd < 0) return;
+        std::set<std::string> active;
+        auto sync_mounts = [&] {
+          auto now = parse_removable_mounts(read_fd_all(mfd), username);
+          for (const auto& mp : now) {
+            if (active.find(mp) == active.end()) {
+              if (!quiet) logline("外接存储挂载，已加入索引: %s", mp.c_str());
+              mon.add_root(mp);
+            }
+          }
+          for (const auto& mp : active) {
+            if (now.find(mp) == now.end()) {
+              if (!quiet) logline("外接存储卸载，已移除索引: %s", mp.c_str());
+              mon.remove_root(mp);
+            }
+          }
+          active.swap(now);
+        };
+        sync_mounts();  // 初始读取（同时清空 POLLPRI 就绪态）
+        while (!g_stop) {
+          struct pollfd pfd{ mfd, POLLPRI | POLLERR, 0 };
+          int rc = ::poll(&pfd, 1, 500);
+          if (rc > 0 && (pfd.revents & (POLLPRI | POLLERR))) {
+            sync_mounts();
+          }
+        }
+        ::close(mfd);
+      });
+    }
+  }
+
   // 周期落盘线程
   std::thread saver([&] {
     while (!g_stop) {
@@ -597,7 +804,7 @@ int main(int argc, char** argv) {
   struct Client {
     std::thread th;
     std::shared_ptr<std::atomic<bool>> done;
-    int fd;
+    std::shared_ptr<std::atomic<int>> fd_slot;
   };
   std::mutex clients_mtx;
   std::vector<Client> clients;
@@ -612,8 +819,9 @@ int main(int argc, char** argv) {
       }
     }
   };
-  auto client_main = [&](int cfd, std::shared_ptr<std::atomic<bool>> done) {
-    handle_client(cfd, idx, mon, roots, t_start
+  auto client_main = [&](std::shared_ptr<std::atomic<int>> fd_slot,
+                         std::shared_ptr<std::atomic<bool>> done) {
+    handle_client(std::move(fd_slot), idx, mon, t_start
 #ifdef KYSEARCH_HAVE_SQLITE
                   ,
                   &text_
@@ -646,16 +854,15 @@ int main(int argc, char** argv) {
         continue;
       }
     }
-    // 30s 接收超时：空闲客户端不会永久滞留
-    struct timeval tv{ 30, 0 };
-    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     auto done = std::make_shared<std::atomic<bool>>(false);
-    std::thread th(client_main, cfd, done);
+    auto fd_slot = std::make_shared<std::atomic<int>>(cfd);
+    std::thread th(client_main, fd_slot, done);
     std::lock_guard<std::mutex> g(clients_mtx);
-    clients.push_back(Client{std::move(th), std::move(done), cfd});
+    clients.push_back(Client{std::move(th), std::move(done), std::move(fd_slot)});
   }
 
   if (!quiet) logline("正在退出：停止监控并保存快照…");
+  if (mount_thread.joinable()) mount_thread.join();
   mon.stop();  // 先停监控（flush 末批事件），再统一落盘
 #ifdef KYSEARCH_HAVE_DBUS
   if (dbus_thread.joinable()) dbus_thread.join();
@@ -667,7 +874,10 @@ int main(int argc, char** argv) {
   idx.save(db);  // 最终快照由 main 独占写出
   {  // 唤醒并回收全部客户端线程（recv 阻塞中的线程由 shutdown 解除）
     std::lock_guard<std::mutex> g(clients_mtx);
-    for (auto& c : clients) ::shutdown(c.fd, SHUT_RDWR);
+    for (auto& c : clients) {
+      int f = c.fd_slot->load();
+      if (f >= 0) ::shutdown(f, SHUT_RDWR);
+    }
     for (auto& c : clients)
       if (c.th.joinable()) c.th.join();
   }

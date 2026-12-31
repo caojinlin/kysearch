@@ -1,5 +1,6 @@
 #include "core/monitor.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/fanotify.h>
@@ -20,6 +21,7 @@
 
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -53,15 +55,37 @@ bool starts_with(const std::string& s, const std::string& p) {
   return s.size() >= p.size() && s.compare(0, p.size(), p) == 0;
 }
 
+std::string normalize_root(const std::string& r) {
+  std::error_code ec;
+  fs::path abs = fs::absolute(fs::path(r), ec);
+  std::string norm = ec ? r : abs.lexically_normal().string();
+  while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+  return norm;
+}
+
+constexpr uint64_t kFanotifyMask =
+    FAN_CREATE | FAN_DELETE | FAN_MOVED_TO | FAN_MOVED_FROM |
+    FAN_DELETE_SELF | FAN_MOVE_SELF | FAN_ONDIR | FAN_CLOSE_WRITE;
+
 std::int64_t now_ms() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
       .count();
 }
 
+template <typename Fsid>
+uint64_t fsid_key(const Fsid& fsid) {
+  static_assert(sizeof(Fsid) == 8, "unexpected fsid size");
+  uint32_t v[2];
+  std::memcpy(v, &fsid, sizeof(v));
+  return (static_cast<uint64_t>(v[0]) << 32) | static_cast<uint64_t>(v[1]);
+}
+
 }  // namespace
 
-Monitor::Monitor(FileIndex& idx, Options opt) : idx_(idx), opt_(std::move(opt)) {}
+Monitor::Monitor(FileIndex& idx, Options opt) : idx_(idx), opt_(std::move(opt)) {
+  for (auto& r : opt_.roots) r = normalize_root(r);
+}
 
 Monitor::~Monitor() { stop(); }
 
@@ -107,7 +131,14 @@ void Monitor::stop() {
   if (rescan_thread_.joinable()) rescan_thread_.join();
   if (fan_fd_ >= 0) close(fan_fd_), fan_fd_ = -1;
   if (inotify_fd_ >= 0) close(inotify_fd_), inotify_fd_ = -1;
-  if (mount_fd_ >= 0) close(mount_fd_), mount_fd_ = -1;
+  {
+    std::lock_guard<std::mutex> fg(fan_mtx_);
+    for (auto& kv : fsid2mountfd_) {
+      if (kv.second >= 0) close(kv.second);
+    }
+    fsid2mountfd_.clear();
+    root2fsid_.clear();
+  }
   if (stop_pipe_[0] >= 0) close(stop_pipe_[0]);
   if (stop_pipe_[1] >= 0) close(stop_pipe_[1]);
   stop_pipe_[0] = stop_pipe_[1] = -1;
@@ -116,58 +147,178 @@ void Monitor::stop() {
 
 void Monitor::rescan_now() { rescan_requested_ = true; }
 
+std::vector<std::string> Monitor::current_roots() const {
+  std::lock_guard<std::mutex> rg(roots_mtx_);
+  return opt_.roots;
+}
+
+void Monitor::add_root(const std::string& root) {
+  const std::string norm = normalize_root(root);
+  if (norm.empty()) return;
+  std::vector<std::string> roots_copy;
+  {
+    std::lock_guard<std::mutex> rg(roots_mtx_);
+    for (const auto& r : opt_.roots) {
+      if (normalize_root(r) == norm) return;
+    }
+    opt_.roots.push_back(norm);
+    roots_copy = opt_.roots;
+  }
+  idx_.set_roots(roots_copy);
+  const MonitorLevel lv = level_.load();
+  if (lv == MonitorLevel::Inotify) {
+    watch_dir_inotify(norm);
+  } else if (lv == MonitorLevel::Fanotify) {
+    std::lock_guard<std::mutex> fg(fan_mtx_);
+    if (fan_fd_ >= 0) {
+      struct statfs sfs {};
+      if (statfs(norm.c_str(), &sfs) == 0 &&
+          fanotify_mark(fan_fd_, FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
+                        kFanotifyMask, AT_FDCWD, norm.c_str()) == 0) {
+        const uint64_t key = fsid_key(sfs.f_fsid);
+        root2fsid_[norm] = key;
+        if (fsid2mountfd_.find(key) == fsid2mountfd_.end()) {
+          int mfd = open(norm.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+          if (mfd >= 0) fsid2mountfd_[key] = mfd;
+        }
+      }
+    }
+  }
+  add_subtree(norm);
+  idx_.finalize();
+}
+
+void Monitor::remove_root(const std::string& root) {
+  const std::string norm = normalize_root(root);
+  if (norm.empty()) return;
+  std::vector<std::string> roots_copy;
+  {
+    std::lock_guard<std::mutex> rg(roots_mtx_);
+    bool found = false;
+    for (auto it = opt_.roots.begin(); it != opt_.roots.end();) {
+      if (normalize_root(*it) == norm) {
+        it = opt_.roots.erase(it);
+        found = true;
+      } else {
+        ++it;
+      }
+    }
+    if (!found) return;
+    roots_copy = opt_.roots;
+  }
+  idx_.set_roots(roots_copy);
+  idx_.remove_by_path_prefix(norm);
+  idx_.remove_by_path(norm);
+  idx_.finalize();
+  {
+    std::lock_guard<std::mutex> fg(fan_mtx_);
+    auto rit = root2fsid_.find(norm);
+    if (rit != root2fsid_.end()) {
+      const uint64_t key = rit->second;
+      root2fsid_.erase(rit);
+      bool shared = false;
+      for (const auto& kv : root2fsid_) {
+        if (kv.second == key) {
+          shared = true;
+          break;
+        }
+      }
+      if (!shared) {
+        if (fan_fd_ >= 0) {
+          fanotify_mark(fan_fd_, FAN_MARK_REMOVE | FAN_MARK_FILESYSTEM,
+                        kFanotifyMask, AT_FDCWD, norm.c_str());
+        }
+        auto fit = fsid2mountfd_.find(key);
+        if (fit != fsid2mountfd_.end()) {
+          if (fit->second >= 0) close(fit->second);
+          fsid2mountfd_.erase(fit);
+        }
+      }
+    }
+  }
+  if (inotify_fd_ >= 0) {
+    const std::string prefix = (norm == "/") ? "/" : (norm + "/");
+    std::lock_guard<std::mutex> wg(watch_mtx_);
+    for (auto it = wd2dir_.begin(); it != wd2dir_.end();) {
+      if (it->second == norm || starts_with(it->second, prefix)) {
+        inotify_rm_watch(inotify_fd_, it->first);
+        it = wd2dir_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+}
+
 // ---------------- L1: fanotify ----------------
 
 bool Monitor::setup_fanotify(std::string& note) {
-  if (opt_.roots.empty()) { note = "无监控根"; return false; }
+  const std::vector<std::string> roots = current_roots();
+  if (roots.empty()) { note = "无监控根"; return false; }
   fan_fd_ = fanotify_init(FAN_CLOEXEC | FAN_NONBLOCK | FAN_CLASS_NOTIF |
                               FAN_REPORT_DFID_NAME,
                           O_RDONLY | O_LARGEFILE | O_CLOEXEC);
   if (fan_fd_ < 0) { note = errno_note("fanotify_init"); return false; }
-  // FAN_ONDIR：无它则 mkdir/rmdir/目录搬入不上报，新目录整树要等对账才可见
-  const uint64_t mask = FAN_CREATE | FAN_DELETE | FAN_MOVED_TO | FAN_MOVED_FROM |
-                        FAN_DELETE_SELF | FAN_MOVE_SELF | FAN_ONDIR |
-                        FAN_CLOSE_WRITE;
-  for (const auto& root : opt_.roots) {
-    if (fanotify_mark(fan_fd_, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, mask,
-                      AT_FDCWD, root.c_str()) != 0) {
-      note = errno_note(("fanotify_mark " + root).c_str());
+
+  std::lock_guard<std::mutex> fg(fan_mtx_);
+  auto cleanup = [&]() {
+    for (auto& kv : fsid2mountfd_) {
+      if (kv.second >= 0) close(kv.second);
+    }
+    fsid2mountfd_.clear();
+    root2fsid_.clear();
+    if (fan_fd_ >= 0) {
       close(fan_fd_);
       fan_fd_ = -1;
+    }
+  };
+
+  // FAN_ONDIR：无它则 mkdir/rmdir/目录搬入不上报，新目录整树要等对账才可见
+  for (const auto& root : roots) {
+    struct statfs sfs {};
+    if (statfs(root.c_str(), &sfs) != 0) {
+      note = errno_note(("statfs " + root).c_str());
+      cleanup();
       return false;
     }
+    if (fanotify_mark(fan_fd_, FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
+                      kFanotifyMask, AT_FDCWD, root.c_str()) != 0) {
+      note = errno_note(("fanotify_mark " + root).c_str());
+      cleanup();
+      return false;
+    }
+    const uint64_t key = fsid_key(sfs.f_fsid);
+    root2fsid_[root] = key;
+    if (fsid2mountfd_.find(key) != fsid2mountfd_.end()) continue;
+
+    // 路径解析能力探测：name_to_handle_at + open_by_handle_at 需要
+    // CAP_DAC_READ_SEARCH（典型场景：守护进程以 root/systemd 系统服务运行）
+    int mfd = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (mfd < 0) {
+      note = errno_note(("open(" + root + ")").c_str());
+      cleanup();
+      return false;
+    }
+    char buf[sizeof(file_handle) + 128];
+    file_handle* fh = (file_handle*)buf;
+    fh->handle_bytes = 128;
+    int mount_id = 0;
+    if (name_to_handle_at(AT_FDCWD, root.c_str(), fh, &mount_id, 0) != 0) {
+      note = errno_note("name_to_handle_at");
+      close(mfd);
+      cleanup();
+      return false;
+    }
+    int probe = open_by_handle_at(mfd, fh, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (probe < 0) {
+      note = "open_by_handle_at 需要权限（CAP_DAC_READ_SEARCH），fanotify 降级";
+      close(mfd);
+      cleanup();
+      return false;
+    }
+    close(probe);
+    fsid2mountfd_[key] = mfd;
   }
-  // 路径解析能力探测：name_to_handle_at + open_by_handle_at 需要
-  // CAP_DAC_READ_SEARCH（典型场景：守护进程以 root/systemd 系统服务运行）
-  mount_fd_ = open(opt_.roots[0].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (mount_fd_ < 0) {
-    note = errno_note("open(root)");
-    close(fan_fd_);
-    fan_fd_ = -1;
-    return false;
-  }
-  char buf[sizeof(file_handle) + 128];
-  file_handle* fh = (file_handle*)buf;
-  fh->handle_bytes = 128;
-  int mount_id = 0;
-  if (name_to_handle_at(AT_FDCWD, opt_.roots[0].c_str(), fh, &mount_id, 0) != 0) {
-    note = errno_note("name_to_handle_at");
-    close(fan_fd_);
-    fan_fd_ = -1;
-    close(mount_fd_);
-    mount_fd_ = -1;
-    return false;
-  }
-  int probe = open_by_handle_at(mount_fd_, fh, O_RDONLY | O_DIRECTORY);
-  if (probe < 0) {
-    note = "open_by_handle_at 需要权限（CAP_DAC_READ_SEARCH），fanotify 降级";
-    close(fan_fd_);
-    fan_fd_ = -1;
-    close(mount_fd_);
-    mount_fd_ = -1;
-    return false;
-  }
-  close(probe);
   return true;
 }
 
@@ -219,9 +370,26 @@ void Monitor::drain_fanotify() {
           break;
         const char* name =
             (const char*)fh->f_handle + fh->handle_bytes;  // NUL 结尾
-        int dirfd = open_by_handle_at(mount_fd_,
+        const uint64_t key = fsid_key(fid->fsid);
+        int dirfd = -1;
+        {
+          std::lock_guard<std::mutex> fg(fan_mtx_);
+          auto mit = fsid2mountfd_.find(key);
+          if (mit != fsid2mountfd_.end()) {
+            dirfd = open_by_handle_at(mit->second,
                                       const_cast<file_handle*>(fh),
-                                      O_RDONLY | O_DIRECTORY);
+                                      O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+          }
+          if (dirfd < 0) {
+            for (const auto& kv : fsid2mountfd_) {
+              if (mit != fsid2mountfd_.end() && kv.first == mit->first) continue;
+              dirfd = open_by_handle_at(kv.second,
+                                        const_cast<file_handle*>(fh),
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+              if (dirfd >= 0) break;
+            }
+          }
+        }
         if (dirfd >= 0) {
           char link[64], dirpath[4096];
           std::snprintf(link, sizeof link, "/proc/self/fd/%d", dirfd);
@@ -231,8 +399,12 @@ void Monitor::drain_fanotify() {
             std::string path = dirpath;
             if (*name) path += '/', path += name;
             bool under_root = false;
-            for (const auto& r : opt_.roots)
-              if (path == r || starts_with(path, r + "/")) under_root = true;
+            {
+              std::lock_guard<std::mutex> rg(roots_mtx_);
+              for (const auto& r : opt_.roots)
+                if (r == "/" || path == r || starts_with(path, r + "/"))
+                  under_root = true;
+            }
             if (under_root) {
               std::lock_guard<std::mutex> g(pending_mtx_);
               pending_[path] = removed;
@@ -253,7 +425,7 @@ bool Monitor::setup_inotify(std::string& note) {
   inotify_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
   if (inotify_fd_ < 0) { note = errno_note("inotify_init1"); return false; }
   watches_ok_ = watches_fail_ = 0;
-  for (const auto& root : opt_.roots) watch_dir_inotify(root);
+  for (const auto& root : current_roots()) watch_dir_inotify(root);
   for (const auto& dir : idx_.all_dir_paths()) watch_dir_inotify(dir);
   if (watches_ok_ == 0) {
     note = errno_note("inotify_add_watch 全部失败");
@@ -290,10 +462,13 @@ void Monitor::add_subtree(const std::string& dir) {
     std::error_code e2;
     if (it->is_symlink(e2)) continue;
     std::string p = it->path().string();
+    struct stat st {};
+    if (::lstat(p.c_str(), &st) != 0) continue;  // 竞态被删或无权限：跳过
+    if (S_ISLNK(st.st_mode)) continue;
+    const std::string nm = it->path().filename().string();
     // 与 Scanner 同一套排除表：整树搬入时不把 .git/node_modules 等一并
     // 索引（既污染结果又耗尽 inotify watch 配额）
-    if (it->is_directory(e2)) {
-      const std::string nm = it->path().filename().string();
+    if (S_ISDIR(st.st_mode)) {
       bool excluded_dir = false;
       for (const auto& x : opt_.exclude_names)
         if (nm == x) { excluded_dir = true; break; }
@@ -301,15 +476,11 @@ void Monitor::add_subtree(const std::string& dir) {
         it.disable_recursion_pending();
         continue;
       }
-    }
-    if (it->is_directory(e2)) {
       watch_dir_inotify(p);
-      std::string nm = it->path().filename().string();
-      idx_.upsert(p, 0, 0, EntryType::Dir, pname_of(nm));
-    } else if (it->is_regular_file(e2)) {
-      std::string nm = it->path().filename().string();
-      std::error_code se;
-      idx_.upsert(p, it->file_size(se), 0, EntryType::File, pname_of(nm));
+      idx_.upsert(p, 0, (std::int64_t)st.st_mtime, EntryType::Dir, pname_of(nm));
+    } else if (S_ISREG(st.st_mode)) {
+      idx_.upsert(p, (u64)st.st_size, (std::int64_t)st.st_mtime, EntryType::File,
+                  pname_of(nm));
     }
   }
 }
@@ -347,7 +518,8 @@ void Monitor::drain_inotify() {
           continue;
         }
       }
-      std::string path = dir + "/" + ev->name;
+      std::string path = (dir == "/") ? ("/" + std::string(ev->name))
+                                      : (dir + "/" + ev->name);
       if (ev->mask & (IN_CREATE | IN_MOVED_TO)) {
         if (ev->mask & IN_ISDIR) {
           { std::lock_guard<std::mutex> g(pending_mtx_); pending_[path] = false; }
@@ -463,29 +635,114 @@ void Monitor::run_rescan() {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     rescan_requested_ = false;
   };
+  auto excluded = [&](const std::string& name) {
+    for (const auto& x : opt_.exclude_names)
+      if (name == x) return true;
+    return false;
+  };
   sleep_until_request_or((int)opt_.rescan_initial_delay_s);
   while (!stop_) {
-    FileIndex fresh;
-    ScanOptions so;
-    so.roots = opt_.roots;
-    so.exclude_names = opt_.exclude_names;
-    so.pinyin_fn = opt_.pinyin_fn;
-    so.threads = 0;
-    Scanner sc(fresh);
-    sc.run(so);
-    // 对账防自毁：根目录整体不可达（配置指向已删除/未挂载路径）时 fresh
-    // 为空，直接 swap 会把热载的完整索引清空（数据"消失"）。空结果仅在
-    // 当前索引也为空时才接受，否则保留索引并告警。
-    if (fresh.alive_count() == 0 && idx_.alive_count() > 0) {
+    // 规范化扫描根，与 Scanner 保持一致
+    std::vector<std::string> roots;
+    for (const auto& r : current_roots()) {
+      std::string norm = normalize_root(r);
+      if (!norm.empty()) roots.push_back(std::move(norm));
+    }
+    if (idx_.roots().empty() && !roots.empty()) idx_.set_roots(roots);
+
+    // 增量流式对账：仅维护 entry_count 字节的 seen 位图（百万条约 1MB），
+    // 避免常规对账期间构建第二份完整 FileIndex 造成双倍内存峰值与 OOM。
+    const size_t snap_n = idx_.entry_count();
+    std::vector<std::uint8_t> seen(snap_n, 0);
+    std::deque<std::string> dir_queue(roots.begin(), roots.end());
+    size_t disk_count = 0;
+    size_t changes = 0;
+
+    while (!dir_queue.empty() && !stop_) {
+      std::string dir = std::move(dir_queue.front());
+      dir_queue.pop_front();
+      int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (dfd < 0) continue;
+      DIR* dp = ::fdopendir(dfd);
+      if (!dp) {
+        ::close(dfd);
+        continue;
+      }
+      while (!stop_) {
+        dirent* ent = ::readdir(dp);
+        if (!ent) break;
+        const char* dname = ent->d_name;
+        if (dname[0] == '.' &&
+            (dname[1] == '\0' || (dname[1] == '.' && dname[2] == '\0')))
+          continue;
+#ifdef DT_LNK
+        if (ent->d_type == DT_LNK) continue;  // 跳过符号链接：防环、防重复
+#endif
+        struct stat st {};
+        if (::fstatat(dfd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        const bool is_dir = S_ISDIR(st.st_mode);
+        const bool is_reg = S_ISREG(st.st_mode);
+        if (!is_dir && !is_reg) continue;
+
+        std::string name(dname);
+        std::string p = (dir == "/") ? ("/" + name) : (dir + "/" + name);
+        ++disk_count;
+
+        const EntryType ty = is_dir ? EntryType::Dir : EntryType::File;
+        const u64 sz = is_reg ? (u64)st.st_size : 0;
+        const std::int64_t mt = (std::int64_t)st.st_mtim.tv_sec;
+
+        if (is_dir && !excluded(name)) dir_queue.push_back(p);
+
+        u32 existing = idx_.find_by_path(p);
+        bool need_upsert = true;
+        if (existing != kNone) {
+          if (existing < seen.size()) seen[existing] = 1;
+          u64 esz = 0;
+          std::int64_t emt = 0;
+          EntryType ety = EntryType::File;
+          std::string epath;
+          if (idx_.snapshot_row(existing, esz, emt, ety, epath) &&
+              esz == sz && emt == mt && ety == ty) {
+            need_upsert = false;
+          }
+        }
+        if (need_upsert) {
+          u32 new_id = idx_.upsert(p, sz, mt, ty, pname_of(name));
+          if (new_id < seen.size()) seen[new_id] = 1;
+          ++changes;
+          if (is_dir && level_ == MonitorLevel::Inotify) watch_dir_inotify(p);
+        }
+      }
+      ::closedir(dp);
+    }
+
+    if (stop_) break;
+
+    // 对账防自毁：根目录整体不可达（配置指向已删除/未挂载路径）时扫描
+    // 为空，不执行删除，保留现索引并告警。
+    if (disk_count == 0 && idx_.alive_count() > 0) {
       if (opt_.on_level)
         opt_.on_level(level_,
                       "对账扫描结果为空（根不可达？），保留现索引不交换");
       if (!stop_) sleep_until_request_or((int)opt_.rescan_interval_s);
       continue;
     }
-    idx_.swap(fresh);  // 原子交换：修复漂移 + 压缩墓碑
-    // 回放扫描期间应用的实时变更：快照早于这些变更，swap 已将其覆盖，
-    // 按原时间序幂等重放到新索引（存在→upsert 最新 stat，不存在→移除）。
+
+    // 删除磁盘上已消失的旧条目（仅检查对账前已存在的 snap_n 范围，
+    // 不误删对账期间实时新建的条目）
+    for (u32 i = 0; i < (u32)seen.size(); ++i) {
+      if (seen[i] || !idx_.alive(i)) continue;
+      u64 esz = 0;
+      std::int64_t emt = 0;
+      EntryType ety = EntryType::File;
+      std::string epath;
+      if (!idx_.snapshot_row(i, esz, emt, ety, epath)) continue;
+      if (idx_.remove_by_path(epath)) ++changes;
+    }
+
+    // 回放扫描期间应用的实时变更，堵住「扫描窗口丢变更」竞态
     {
       std::deque<std::pair<std::string, bool>> replay;
       {
@@ -493,10 +750,40 @@ void Monitor::run_rescan() {
         replay.swap(recent_);
       }
       for (const auto& kv : replay) apply_one(kv.first, kv.second);
-      if (!replay.empty()) idx_.finalize();  // 重放量大时重整倒排，保搜索性能
+      changes += replay.size();
     }
+
+    if (changes > 0 || idx_.pending_updates() > 0) idx_.finalize();
+
+    // 墓碑比例过高（>20% 且总条目 >1024）时做一次紧凑压缩，其余稳态
+    // 对账完全免除双倍索引峰值内存
+    const size_t total = idx_.entry_count();
+    const size_t alive = idx_.alive_count();
+    if (total > 1024 && (total - alive) * 5 > total && !stop_) {
+      FileIndex fresh;
+      ScanOptions so;
+      so.roots = current_roots();
+      so.exclude_names = opt_.exclude_names;
+      so.pinyin_fn = opt_.pinyin_fn;
+      so.threads = 0;
+      so.cancel = &stop_;
+      Scanner sc(fresh);
+      sc.run(so);
+      if (stop_) break;
+      if (!(fresh.alive_count() == 0 && idx_.alive_count() > 0)) {
+        idx_.swap(fresh);
+        std::deque<std::pair<std::string, bool>> replay2;
+        {
+          std::lock_guard<std::mutex> g(recent_mtx_);
+          replay2.swap(recent_);
+        }
+        for (const auto& kv : replay2) apply_one(kv.first, kv.second);
+        if (!replay2.empty()) idx_.finalize();
+      }
+    }
+
     if (level_ == MonitorLevel::Inotify) {
-      // 换索引后 watch 仍然有效（路径不变），补齐可能漏掉的新目录
+      // 补齐可能漏掉的新目录 watch（幂等）
       for (const auto& d : idx_.all_dir_paths()) watch_dir_inotify(d);
     }
     if (stop_) break;

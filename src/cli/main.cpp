@@ -497,6 +497,10 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string cmd = argv[1];
+  if (cmd == "--version" || cmd == "-v") {
+    std::printf("kysearch-cli %s\n", KYSEARCH_VERSION_STR);
+    return 0;
+  }
   std::vector<std::string> args(argv + 2, argv + argc);
   if (cmd == "scan") return cmd_scan(args);
   if (cmd == "search") return cmd_search(args);

@@ -7,14 +7,18 @@
 #include <QMainWindow>
 #include <QElapsedTimer>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <vector>
 
 #include "core/index.h"
 
-class QDockWidget;
+class QButtonGroup;
 class QListWidget;
 class QPlainTextEdit;
+class QPushButton;
+class QSplitter;
 class QStackedWidget;
 #include "gui/resultmodel.h"
 
@@ -50,6 +54,7 @@ class MainWindow : public QMainWindow {
   void setQueryForTest(const QString& text);
   bool hasResults() const { return model_ && model_->rowCount() > 0; }
   void selectRowForTest(int row);
+  void toggleVisibility();  // 单实例 --toggle 与热键共用
   static void RevealInFileManager(const QString& path, bool& revealed);  // --reveal 与右键共用
 
  protected:
@@ -73,6 +78,9 @@ class MainWindow : public QMainWindow {
   void startScan();
   void runSearch();
   void runRemoteSearch();
+  void sendRemoteSearch(int offset);
+  void updateHighlightTerms();
+  void startPreviewWorker();
   void openSelected(bool openFolder);
 private:
   void revealInFileManager(const QString& path, bool& revealed);
@@ -96,14 +104,24 @@ public:
   QString effectiveQuery() const;  // 搜索框文本 + 工具栏开关（文件夹等）合成
 
   QTimer* reconnectTimer_ = nullptr;  // 远程模式守护进程重启期间自动重连
+  QTimer* pingTimer_ = nullptr;       // 远程模式 60s 保活 PING
 
   QLineEdit* searchEdit_ = nullptr;
   QToolButton* pathBtn_ = nullptr;
   QToolButton* caseBtn_ = nullptr;
   QToolButton* wordBtn_ = nullptr;
   QToolButton* regexBtn_ = nullptr;
+  QToolButton* facetsToggleBtn_ = nullptr;
+  QToolButton* previewToggleBtn_ = nullptr;
+  QToolButton* themeToggleBtn_ = nullptr;
+  QToolButton* moreBtn_ = nullptr;
+  QVector<QAction*> moreThemeActs_;
+  QButtonGroup* catGroup_ = nullptr;
+  QVector<QPushButton*> catButtons_;
+  QSplitter* splitter_ = nullptr;
   QTableView* view_ = nullptr;
   ResultModel* model_ = nullptr;
+  HighlightDelegate* highlightDelegate_ = nullptr;
   QLabel* leftStatus_ = nullptr;
   QLabel* rightStatus_ = nullptr;
   QTimer* debounce_ = nullptr;
@@ -123,25 +141,44 @@ public:
   QByteArray sockBuf_;  // 原始字节累积：行完整后再解码 UTF-8（块边界可能切断多字节字符）
   std::vector<ResultModel::RemoteRow> remoteRows_;
   QElapsedTimer remoteTimer_;
+  quint64 remoteReqId_ = 0;        // 最新发出的 SEARCH2 请求 ID
+  quint64 remoteActiveReqId_ = 0;  // 当前正在接收的响应 ID
+  qint64 remoteTotal_ = 0;         // 服务端真实命中总数
+  int remoteLimit_ = 5000;         // 单次分页拉取上限
+  bool remoteLoadingMore_ = false; // 是否正在追加分页（offset > 0）
+  bool remoteFirstPagePending_ = false;  // 首屏 offset=0 在途（防滚动触发错页追加）
 
   QSystemTrayIcon* tray_ = nullptr;
   GlobalHotkey* hotkey_ = nullptr;
   QPalette defaultPalette_;
-  QDockWidget* facetsDock_ = nullptr;
-  QListWidget* quickList_ = nullptr;  // 类型快速过滤（固定分类，单选）
+  QWidget* facetsPanel_ = nullptr;
   QListWidget* facetList_ = nullptr;  // 筛选分布（动态聚合，点击追加）
   QString typeFilter_;                // 当前类型过滤语法（空=全部）
-  QDockWidget* previewDock_ = nullptr;
+  QWidget* previewPanel_ = nullptr;
+  QWidget* previewHeader_ = nullptr;
+  QLabel* previewIconLabel_ = nullptr;
+  QLabel* previewTitleLabel_ = nullptr;
+  QLabel* previewMetaLabel_ = nullptr;
   QStackedWidget* previewStack_ = nullptr;
   QPlainTextEdit* previewText_ = nullptr;
   QLabel* previewImage_ = nullptr;
   QLabel* previewInfo_ = nullptr;
-  int sortCol_ = 0;
+  int sortCol_ = -1;  // -1 = 默认相关性排序；>=0 为用户点击列排序
   Qt::SortOrder sortOrder_ = Qt::AscendingOrder;
   std::thread searchThread_;
   std::atomic<bool> scanCancel_{false};  // 退出时取消在途扫描（防关不掉）
   std::atomic<int> searchGen_{0};
   int pendingSelectRow_ = -1;  // 结果送达后再应用选中（异步搜索竞态）
+
+  // 异步预览工作线程（文件读取 / 图片缩放 / PDF 首页渲染不阻塞 UI）
+  std::thread previewThread_;
+  std::mutex previewMtx_;
+  std::condition_variable previewCv_;
+  bool previewStop_ = false;
+  bool previewHasJob_ = false;
+  QString previewJobPath_;
+  int previewJobGen_ = 0;
+  std::atomic<int> previewGen_{0};
 
   kysearch::FileIndex index_;
   Options opt_;

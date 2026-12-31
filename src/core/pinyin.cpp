@@ -29,22 +29,6 @@ inline char ascii_lower_c(char c) {
   return (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
 }
 
-// 模糊音（标准五对）：z↔zh c↔ch s↔sh n↔l f↔h —— 返回替换后的替代读音
-std::string fuzzy_alt(const std::string& s) {
-  struct Rule { const char* from; const char* to; };
-  static const Rule kRules[] = {
-      {"zh", "z"}, {"z", "zh"}, {"ch", "c"}, {"c", "ch"},
-      {"sh", "s"}, {"s", "sh"}, {"n", "l"},  {"l", "n"},
-      {"f", "h"},  {"h", "f"},
-  };
-  for (const auto& r : kRules) {
-    size_t n = std::strlen(r.from);
-    if (s.size() > n && s.compare(0, n, r.from) == 0)
-      return std::string(r.to) + s.substr(n);
-  }
-  return s;
-}
-
 // 解析全部 UTF-8 码点（容错：非法序列按单字节处理）
 struct Cp {
   u32 cp;
@@ -52,6 +36,25 @@ struct Cp {
 };
 
 }  // namespace
+
+std::string pinyin_normalize(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    char c = ascii_lower_c(s[i]);
+    if ((c == 'z' || c == 'c' || c == 's') && i + 1 < s.size() &&
+        ascii_lower_c(s[i + 1]) == 'h') {
+      out.push_back(c);
+      i += 2;
+      continue;
+    }
+    if (c == 'l') c = 'n';
+    else if (c == 'h') c = 'f';
+    out.push_back(c);
+    ++i;
+  }
+  return out;
+}
 
 std::string pinyin_key(const std::string& name) {
   if (name.empty()) return {};
@@ -120,7 +123,7 @@ std::string pinyin_key(const std::string& name) {
   }
   if (!has_cjk) return {};
 
-  // 变体展开：全拼（上限 16，含模糊音）与首字母（上限 16，含模糊首字母）
+  // 变体展开：仅展开多音字（上限 8），模糊音改由 pinyin_normalize() 统一归一化
   constexpr char SEP = '\x1f';
   std::vector<std::string> variants;
   auto expand = [&](bool initials, size_t cap) {
@@ -130,33 +133,32 @@ std::string pinyin_key(const std::string& name) {
         for (auto& s : cur) s += it.raw_lower;
         continue;
       }
-      // 候选读音：全部读音 + 模糊音替代（去重，默认在前）
-      std::vector<std::string> readings = it.readings;
+      // 候选读音：仅多音字（去重，默认在前）
+      std::vector<std::string> choices;
       for (const auto& r : it.readings) {
-        std::string alt = fuzzy_alt(r);
-        if (std::find(readings.begin(), readings.end(), alt) == readings.end())
-          readings.push_back(std::move(alt));
+        std::string piece = initials ? std::string(1, r[0]) : r;
+        if (std::find(choices.begin(), choices.end(), piece) == choices.end())
+          choices.push_back(std::move(piece));
       }
       std::vector<std::string> nxt;
-      nxt.reserve(cur.size() * readings.size());
+      nxt.reserve(std::min(cap, cur.size() * choices.size()));
       for (const auto& base : cur) {
-        for (const auto& r : readings) {
+        for (const auto& p : choices) {
           if (nxt.size() >= cap) break;
-          nxt.push_back(base + (initials ? std::string(1, r[0]) : r));
+          nxt.push_back(base + p);
         }
+        if (nxt.size() >= cap) break;
       }
-      if (nxt.empty()) {  // 超限兜底：全部退回默认读音
+      if (nxt.empty()) {
         for (const auto& base : cur)
-          nxt.push_back(base + (initials
-                                    ? std::string(1, it.readings[0][0])
-                                    : it.readings[0]));
+          nxt.push_back(base + choices[0]);
       }
       cur = std::move(nxt);
     }
-    for (auto& s : cur) variants.push_back(std::move(s));
+    for (auto& s : cur) variants.push_back(pinyin_normalize(s));
   };
-  expand(false, 16);
-  expand(true, 16);
+  expand(false, 8);
+  expand(true, 8);
 
   // 去重合并
   std::sort(variants.begin(), variants.end());

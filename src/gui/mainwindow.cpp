@@ -2,6 +2,7 @@
 
 #include <QActionGroup>
 #include <QApplication>
+#include <QButtonGroup>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QCompleter>
@@ -9,17 +10,23 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
+#include <QFileIconProvider>
 #include <QFileInfo>
+#include <QFontDatabase>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
-#include <QMenuBar>
 #include <QMessageBox>
+#include <QPainter>
 #include <QPalette>
+#include <QScrollBar>
 #include <QSettings>
 #include <QShortcut>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QProcess>
 #include <functional>
@@ -38,7 +45,6 @@
 #include <QDBusInterface>
 #include <QDBusReply>
 #endif
-#include <QDockWidget>
 #include <QListWidget>
 #include <QPushButton>
 #include <QPlainTextEdit>
@@ -66,6 +72,18 @@ QString human_size_q(qint64 b) {
   double v = (double)b;
   while (v >= 1024.0 && u < 4) { v /= 1024.0; ++u; }
   return u == 0 ? QString("%1 B").arg(b) : QString("%1 %2").arg(v, 0, 'f', 1).arg(units[u]);
+}
+
+QIcon makeSearchIcon(const QColor& col) {
+  QPixmap pm(18, 18);
+  pm.fill(Qt::transparent);
+  QPainter p(&pm);
+  p.setRenderHint(QPainter::Antialiasing, true);
+  QPen pen(col, 1.8, Qt::SolidLine, Qt::RoundCap);
+  p.setPen(pen);
+  p.drawEllipse(QRectF(2.5, 2.5, 9.5, 9.5));
+  p.drawLine(QPointF(10.8, 10.8), QPointF(15.2, 15.2));
+  return QIcon(pm);
 }
 
 // ---- 开机自启（托盘与设置页共用同一 desktop 文件）----
@@ -110,6 +128,7 @@ MainWindow::MainWindow(const Options& opt, QWidget* parent)
   applyTheme(opt_.theme);
   setupTray();
   setupHotkey();
+  startPreviewWorker();
   if (opt_.remote) {
     sock_ = new QLocalSocket(this);
     connect(sock_, &QLocalSocket::connected, this,
@@ -131,6 +150,14 @@ MainWindow::MainWindow(const Options& opt, QWidget* parent)
       sock_->abort();
       sock_->connectToServer(opt_.socket);
     });
+    // 长连接 60s 保活 PING（防守护进程空闲超时断开）
+    pingTimer_ = new QTimer(this);
+    pingTimer_->setInterval(60000);
+    connect(pingTimer_, &QTimer::timeout, this, [this] {
+      if (shuttingDown_) return;
+      if (sock_ && sock_->state() == QLocalSocket::ConnectedState)
+        sock_->write("PING\n");
+    });
     leftStatus_->setText(tr("⟳ 连接守护进程 %1 …").arg(opt_.socket));
     sock_->connectToServer(opt_.socket);
     reconnectTimer_->start();  // 首连失败也由该定时器兜底重试
@@ -141,7 +168,14 @@ MainWindow::MainWindow(const Options& opt, QWidget* parent)
 
 MainWindow::~MainWindow() {
   shuttingDown_ = true;
-  ++searchGen_;  // 作废在途异步搜索
+  ++searchGen_;   // 作废在途异步搜索
+  ++previewGen_;  // 作废在途异步预览
+  {
+    std::lock_guard<std::mutex> lk(previewMtx_);
+    previewStop_ = true;
+  }
+  previewCv_.notify_all();
+  if (previewThread_.joinable()) previewThread_.join();
   if (searchThread_.joinable()) searchThread_.join();
   // 先静默 socket：其析构会同步发 disconnected，此时子控件已析构
   if (sock_) {
@@ -154,80 +188,111 @@ MainWindow::~MainWindow() {
 
 void MainWindow::buildUi() {
   setWindowTitle(tr("麒麟快搜 · KySearch"));
-  resize(1000, 640);
+  resize(1220, 720);
 
   auto* central = new QWidget(this);
+  central->setObjectName(QStringLiteral("rootCanvas"));
   auto* rootLayout = new QVBoxLayout(central);
-  rootLayout->setContentsMargins(8, 8, 8, 8);
-  rootLayout->setSpacing(6);
+  rootLayout->setContentsMargins(0, 0, 0, 0);
+  rootLayout->setSpacing(0);
 
-  // ---- 顶栏：搜索框 + 模式开关 ----
+  // ---- 顶部命令栏（搜索框 + 模式开关 + 工具区 + 水平分类胶囊）----
+  auto* topBar = new QWidget(central);
+  topBar->setObjectName(QStringLiteral("topBar"));
+  auto* topBarLay = new QVBoxLayout(topBar);
+  topBarLay->setContentsMargins(14, 12, 14, 10);
+  topBarLay->setSpacing(9);
+
   auto* top = new QHBoxLayout();
-  searchEdit_ = new QLineEdit(central);
+  top->setSpacing(6);
+  searchEdit_ = new QLineEdit(topBar);
+  searchEdit_->setObjectName(QStringLiteral("searchInput"));
   searchEdit_->setPlaceholderText(
-      tr("输入即搜索：空格=AND；ext:docx size:>10mb dm:today type:dir "
-         "content:关键词；拼音 shouji/sj"));
+      tr("搜索文件名、拼音，或使用 *.pdf  ext:docx  size:>10mb  dm:today  folder:  content:关键词"));
   searchEdit_->setClearButtonEnabled(true);
+  searchEdit_->setMinimumHeight(40);
+  searchEdit_->addAction(makeSearchIcon(QColor(120, 134, 156)),
+                         QLineEdit::LeadingPosition);
   QFont f = searchEdit_->font();
   f.setPointSize(11);
   searchEdit_->setFont(f);
 
-  pathBtn_ = new QToolButton(central);
+  pathBtn_ = new QToolButton(topBar);
   pathBtn_->setText(tr("路径"));
   pathBtn_->setToolTip(tr("按全路径搜索（默认只搜文件名）"));
-  caseBtn_ = new QToolButton(central);
+  caseBtn_ = new QToolButton(topBar);
   caseBtn_->setText("Aa");
   caseBtn_->setToolTip(tr("区分大小写"));
-  wordBtn_ = new QToolButton(central);
+  wordBtn_ = new QToolButton(topBar);
   wordBtn_->setText(tr("全字"));
   wordBtn_->setToolTip(tr("全字匹配（边界不是字母/数字/下划线）"));
-  regexBtn_ = new QToolButton(central);
+  regexBtn_ = new QToolButton(topBar);
   regexBtn_->setText(".*");
   regexBtn_->setToolTip(tr("正则模式（RE2，防回溯卡死；原始大小写，可用 (?i)）"));
   for (auto* b : {pathBtn_, caseBtn_, wordBtn_, regexBtn_}) {
+    b->setObjectName(QStringLiteral("modeToggle"));
     b->setCheckable(true);
-    b->setAutoRaise(true);
+    b->setAutoRaise(false);
+    b->setMinimumHeight(34);
+    b->setCursor(Qt::PointingHandCursor);
     connect(b, &QToolButton::toggled, this, [this](bool) {
-      debounce_->start();  // 开关切换立即重搜（原需重新输入才生效）
+      debounce_->start();
     });
   }
 
-  top->addWidget(searchEdit_, 1);
-  top->addWidget(pathBtn_);
-  top->addWidget(caseBtn_);
-  top->addWidget(wordBtn_);
-  top->addWidget(regexBtn_);
+  auto* sep = new QFrame(topBar);
+  sep->setObjectName(QStringLiteral("vSep"));
+  sep->setFixedSize(1, 22);
 
-  // ---- 结果表 ----
-  model_ = new ResultModel(this);
-  view_ = new QTableView(central);
-  view_->setModel(model_);
-  view_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-  view_->setSelectionBehavior(QAbstractItemView::SelectRows);
-  view_->setSelectionMode(QAbstractItemView::ExtendedSelection);
-  view_->setAlternatingRowColors(true);
-  view_->verticalHeader()->setDefaultSectionSize(26);
-  view_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-  view_->setColumnWidth(0, 280);
-  view_->setColumnWidth(2, 90);
-  view_->setColumnWidth(3, 140);
-  view_->setColumnWidth(4, 64);
-  view_->setContextMenuPolicy(Qt::CustomContextMenu);
+  facetsToggleBtn_ = new QToolButton(topBar);
+  facetsToggleBtn_->setObjectName(QStringLiteral("utilToggle"));
+  facetsToggleBtn_->setText(tr("分布"));
+  facetsToggleBtn_->setToolTip(tr("显示/隐藏左侧结果分布面板"));
+  facetsToggleBtn_->setCheckable(true);
+  facetsToggleBtn_->setChecked(true);
+  facetsToggleBtn_->setMinimumHeight(34);
+  facetsToggleBtn_->setCursor(Qt::PointingHandCursor);
 
-  rootLayout->addLayout(top);
-  rootLayout->addWidget(view_, 1);
-  setCentralWidget(central);
+  previewToggleBtn_ = new QToolButton(topBar);
+  previewToggleBtn_->setObjectName(QStringLiteral("utilToggle"));
+  previewToggleBtn_->setText(tr("预览"));
+  previewToggleBtn_->setToolTip(tr("显示/隐藏右侧预览面板"));
+  previewToggleBtn_->setCheckable(true);
+  previewToggleBtn_->setChecked(true);
+  previewToggleBtn_->setMinimumHeight(34);
+  previewToggleBtn_->setCursor(Qt::PointingHandCursor);
 
-  // ---- 菜单：主题 ----
-  auto* viewMenu = menuBar()->addMenu(tr("视图"));
-  auto* themeMenu = viewMenu->addMenu(tr("主题"));
+  themeToggleBtn_ = new QToolButton(topBar);
+  themeToggleBtn_->setObjectName(QStringLiteral("utilBtn"));
+  themeToggleBtn_->setText(tr("深色"));
+  themeToggleBtn_->setToolTip(tr("快速切换浅色/深色主题"));
+  themeToggleBtn_->setMinimumHeight(34);
+  themeToggleBtn_->setCursor(Qt::PointingHandCursor);
+  connect(themeToggleBtn_, &QToolButton::clicked, this, [this] {
+    const int next = (curTheme_ == 2) ? 1 : 2;
+    applyTheme(next);
+    QSettings s;
+    s.setValue("theme", next);
+  });
+
+  moreBtn_ = new QToolButton(topBar);
+  moreBtn_->setObjectName(QStringLiteral("utilBtn"));
+  moreBtn_->setText(QStringLiteral("⋯"));
+  moreBtn_->setToolTip(tr("更多操作与设置"));
+  moreBtn_->setMinimumHeight(34);
+  moreBtn_->setMinimumWidth(36);
+  moreBtn_->setCursor(Qt::PointingHandCursor);
+  moreBtn_->setPopupMode(QToolButton::InstantPopup);
+  auto* moreMenu = new QMenu(moreBtn_);
+  auto* themeSub = moreMenu->addMenu(tr("主题"));
   auto* themeGroup = new QActionGroup(this);
   const QStringList themeNames = {tr("跟随系统"), tr("浅色"), tr("深色")};
   for (int i = 0; i < themeNames.size(); ++i) {
-    auto* act = themeMenu->addAction(themeNames[i]);
+    auto* act = themeSub->addAction(themeNames[i]);
     act->setCheckable(true);
     act->setChecked(i == 0);
     act->setActionGroup(themeGroup);
+    moreThemeActs_.append(act);
     const int mode = i;
     connect(act, &QAction::triggered, this, [this, mode] {
       applyTheme(mode);
@@ -235,115 +300,262 @@ void MainWindow::buildUi() {
       s.setValue("theme", mode);
     });
   }
-  viewMenu->addAction(tr("重建索引"), this, [this] { rebuildIndex(); });
-  viewMenu->addAction(tr("类型过滤与分布侧栏"), this, [this] {
-    facetsDock_->setVisible(!facetsDock_->isVisible());
-  });
-  viewMenu->addAction(tr("预览面板"), this, [this] {
-    previewDock_->setVisible(!previewDock_->isVisible());
-  });
-  viewMenu->addAction(tr("导出结果为 CSV…"), this, [this] { exportCsv(); });
-  viewMenu->addAction(tr("设置…"), this, [this] { openSettings(); });
+  moreMenu->addSeparator();
+  moreMenu->addAction(tr("重建索引"), this, [this] { rebuildIndex(); });
+  moreMenu->addAction(tr("导出结果为 CSV…"), this, [this] { exportCsv(); });
+  moreMenu->addAction(tr("守护进程状态…"), this, [this] { showDaemonStatus(); });
+  moreMenu->addSeparator();
+  moreMenu->addAction(tr("设置…"), this, [this] { openSettings(); });
+  moreBtn_->setMenu(moreMenu);
 
-  // ---- 侧栏：类型快速过滤（固定分类）+ 筛选分布（动态聚合）----
-  facetsDock_ = new QDockWidget(tr("类型过滤与分布"), this);
-  auto* facetsHost = new QWidget(facetsDock_);
-  auto* facetsLay = new QVBoxLayout(facetsHost);
-  facetsLay->setContentsMargins(4, 6, 4, 4);
-  facetsLay->setSpacing(2);
-  auto* quickLabel = new QLabel(tr("按类型快速过滤"), facetsHost);
-  quickLabel->setStyleSheet("font-weight: bold; color: gray;");
-  facetsLay->addWidget(quickLabel);
+  top->addWidget(searchEdit_, 1);
+  top->addSpacing(4);
+  top->addWidget(pathBtn_);
+  top->addWidget(caseBtn_);
+  top->addWidget(wordBtn_);
+  top->addWidget(regexBtn_);
+  top->addSpacing(2);
+  top->addWidget(sep);
+  top->addSpacing(2);
+  top->addWidget(facetsToggleBtn_);
+  top->addWidget(previewToggleBtn_);
+  top->addWidget(themeToggleBtn_);
+  top->addWidget(moreBtn_);
+  topBarLay->addLayout(top);
 
-  quickList_ = new QListWidget(facetsHost);
-  quickList_->setWordWrap(true);
-  struct Cat { const char* label; const char* icon; const char* syntax; };
+  // ---- 水平类型过滤胶囊条 ----
+  auto* catLay = new QHBoxLayout();
+  catLay->setContentsMargins(0, 0, 0, 0);
+  catLay->setSpacing(6);
+  catGroup_ = new QButtonGroup(this);
+  catGroup_->setExclusive(true);
+  struct Cat { const char* label; const char* syntax; };
   const Cat cats[] = {
-      {QT_TRANSLATE_NOOP("MainWindow", "全部"), "system-search", ""},
-      {QT_TRANSLATE_NOOP("MainWindow", "文件夹"), "folder", "type:dir"},
-      {QT_TRANSLATE_NOOP("MainWindow", "文档"),
-       "x-office-document", "ext:doc,docx,wps,rtf,odt"},
-      {QT_TRANSLATE_NOOP("MainWindow", "表格"),
-       "x-office-spreadsheet", "ext:xls,xlsx,et,csv,ods"},
-      {QT_TRANSLATE_NOOP("MainWindow", "演示"),
-       "x-office-presentation", "ext:ppt,pptx,dps,odp"},
-      {"PDF", "application-pdf", "ext:pdf"},
-      {QT_TRANSLATE_NOOP("MainWindow", "图片"), "image-x-generic",
+      {QT_TRANSLATE_NOOP("MainWindow", "全部"), ""},
+      {QT_TRANSLATE_NOOP("MainWindow", "文件夹"), "type:dir"},
+      {QT_TRANSLATE_NOOP("MainWindow", "文档"), "ext:doc,docx,wps,rtf,odt"},
+      {QT_TRANSLATE_NOOP("MainWindow", "表格"), "ext:xls,xlsx,et,csv,ods"},
+      {QT_TRANSLATE_NOOP("MainWindow", "演示"), "ext:ppt,pptx,dps,odp"},
+      {"PDF", "ext:pdf"},
+      {QT_TRANSLATE_NOOP("MainWindow", "图片"),
        "ext:jpg,jpeg,png,gif,bmp,webp,svg,tiff,heic,ico"},
-      {QT_TRANSLATE_NOOP("MainWindow", "视频"), "video-x-generic",
+      {QT_TRANSLATE_NOOP("MainWindow", "视频"),
        "ext:mp4,mkv,avi,mov,wmv,flv,ts,webm,m4v"},
-      {QT_TRANSLATE_NOOP("MainWindow", "音频"), "audio-x-generic",
+      {QT_TRANSLATE_NOOP("MainWindow", "音频"),
        "ext:mp3,wav,flac,ape,aac,ogg,wma,m4a"},
-      {QT_TRANSLATE_NOOP("MainWindow", "压缩文件"), "application-x-archive",
+      {QT_TRANSLATE_NOOP("MainWindow", "压缩文件"),
        "ext:zip,rar,7z,tar,gz,bz2,xz,iso"},
   };
-  for (const auto& c : cats) {
-    auto* it = new QListWidgetItem(QIcon::fromTheme(c.icon),
-                                   tr(c.label), quickList_);
-    it->setData(Qt::UserRole, QString::fromLatin1(c.syntax));
-    it->setToolTip(
-        c.syntax[0] ? tr("%1（%2）").arg(tr(c.label)).arg(c.syntax) : QString());
+  for (int i = 0; i < (int)(sizeof(cats) / sizeof(cats[0])); ++i) {
+    auto* btn = new QPushButton(tr(cats[i].label), topBar);
+    btn->setObjectName(QStringLiteral("catPill"));
+    btn->setCheckable(true);
+    btn->setCursor(Qt::PointingHandCursor);
+    btn->setProperty("syntax", QString::fromLatin1(cats[i].syntax));
+    if (cats[i].syntax[0])
+      btn->setToolTip(tr("%1（%2）").arg(tr(cats[i].label)).arg(cats[i].syntax));
+    catGroup_->addButton(btn, i);
+    catButtons_.append(btn);
+    catLay->addWidget(btn);
   }
-  quickList_->setCurrentRow(0);
-  // 高度按行数固定，保证 10 个分类全部可见（不出现滚动裁剪）
-  quickList_->setFixedHeight(
-      quickList_->sizeHintForRow(0) * (int)(sizeof(cats) / sizeof(cats[0])) + 6);
-  facetsLay->addWidget(quickList_);
-  connect(quickList_, &QListWidget::currentRowChanged, this, [this](int) {
-    const QString syn = quickList_->currentItem()
-                            ? quickList_->currentItem()->data(Qt::UserRole).toString()
-                            : QString();
-    if (syn == typeFilter_) return;
-    typeFilter_ = syn;
-    debounce_->start();  // 切换分类立即重搜（与搜索词叠加）
-  });
-  // 自动化测试钩子：KYSEARCH_GUI_TYPE=<行号> 程序化选择分类（走同一信号路径）
+  catButtons_[0]->setChecked(true);
+  catLay->addStretch(1);
+  topBarLay->addLayout(catLay);
+
+  connect(catGroup_,
+          static_cast<void (QButtonGroup::*)(int)>(&QButtonGroup::buttonClicked),
+          this, [this](int id) {
+            if (id < 0 || id >= catButtons_.size()) return;
+            const QString syn = catButtons_[id]->property("syntax").toString();
+            if (syn == typeFilter_) return;
+            typeFilter_ = syn;
+            debounce_->start();
+          });
+  // 自动化测试钩子：KYSEARCH_GUI_TYPE=<行号> 程序化选择分类
   if (const char* tn = std::getenv("KYSEARCH_GUI_TYPE")) {
     const int row = std::atoi(tn);
-    QTimer::singleShot(500, this, [this, row] { quickList_->setCurrentRow(row); });
+    if (row >= 0 && row < catButtons_.size())
+      QTimer::singleShot(500, this, [this, row] { catButtons_[row]->click(); });
   }
 
-  auto* facetLabel = new QLabel(tr("筛选分布（当前结果）"), facetsHost);
-  facetLabel->setStyleSheet("font-weight: bold; color: gray;");
-  facetsLay->addWidget(facetLabel);
-  facetList_ = new QListWidget(facetsHost);
-  facetList_->setWordWrap(true);
-  facetsLay->addWidget(facetList_, 1);
-  facetsDock_->setWidget(facetsHost);
-  facetsDock_->setFeatures(QDockWidget::DockWidgetMovable |
-                           QDockWidget::DockWidgetClosable);
-  addDockWidget(Qt::LeftDockWidgetArea, facetsDock_);
-  facetsDock_->show();  // 默认显示（类型快速过滤入口）
-  connect(facetList_, &QListWidget::itemClicked, this,
-          [this](QListWidgetItem* it) { applyFacet(it->data(Qt::UserRole).toString()); });
+  rootLayout->addWidget(topBar);
 
-  // ---- 预览面板 ----
-  previewDock_ = new QDockWidget(tr("预览"), this);
-  previewStack_ = new QStackedWidget(previewDock_);
+  // ---- 主工作区：三栏无边框卡片 QSplitter ----
+  auto* bodyHost = new QWidget(central);
+  auto* bodyLay = new QVBoxLayout(bodyHost);
+  bodyLay->setContentsMargins(12, 10, 12, 10);
+  bodyLay->setSpacing(0);
+
+  splitter_ = new QSplitter(Qt::Horizontal, bodyHost);
+  splitter_->setObjectName(QStringLiteral("mainSplitter"));
+  splitter_->setHandleWidth(10);
+  splitter_->setChildrenCollapsible(false);
+
+  // 1) 左侧：结果分布卡片
+  facetsPanel_ = new QWidget(splitter_);
+  facetsPanel_->setObjectName(QStringLiteral("sideCard"));
+  facetsPanel_->setMinimumWidth(168);
+  auto* facetsLay = new QVBoxLayout(facetsPanel_);
+  facetsLay->setContentsMargins(10, 10, 10, 10);
+  facetsLay->setSpacing(6);
+  auto* facetTitle = new QLabel(tr("结果分布"), facetsPanel_);
+  facetTitle->setObjectName(QStringLiteral("cardHeader"));
+  facetsLay->addWidget(facetTitle);
+  facetList_ = new QListWidget(facetsPanel_);
+  facetList_->setObjectName(QStringLiteral("facetList"));
+  facetList_->setFrameShape(QFrame::NoFrame);
+  facetList_->setWordWrap(true);
+  facetList_->setSpacing(1);
+  facetsLay->addWidget(facetList_, 1);
+  connect(facetList_, &QListWidget::itemClicked, this,
+          [this](QListWidgetItem* it) {
+            applyFacet(it->data(Qt::UserRole).toString());
+          });
+
+  // 2) 中央：结果列表主卡片
+  auto* tableCard = new QWidget(splitter_);
+  tableCard->setObjectName(QStringLiteral("tableCard"));
+  auto* tableLay = new QVBoxLayout(tableCard);
+  tableLay->setContentsMargins(0, 0, 0, 0);
+  tableLay->setSpacing(0);
+
+  model_ = new ResultModel(this);
+  highlightDelegate_ = new HighlightDelegate(this);
+  view_ = new QTableView(tableCard);
+  view_->setObjectName(QStringLiteral("resultTable"));
+  view_->setFrameShape(QFrame::NoFrame);
+  view_->setModel(model_);
+  view_->setItemDelegate(highlightDelegate_);
+  view_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  view_->setSelectionBehavior(QAbstractItemView::SelectRows);
+  view_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+  view_->setAlternatingRowColors(true);
+  view_->setShowGrid(false);
+  view_->setWordWrap(false);
+  view_->setTextElideMode(Qt::ElideMiddle);
+  view_->setMouseTracking(true);
+  view_->setIconSize(QSize(20, 20));
+  view_->setDragEnabled(true);
+  view_->setDragDropMode(QAbstractItemView::DragOnly);
+  view_->verticalHeader()->setVisible(false);
+  view_->verticalHeader()->setDefaultSectionSize(34);
+  view_->horizontalHeader()->setHighlightSections(false);
+  view_->horizontalHeader()->setStretchLastSection(false);
+  view_->horizontalHeader()->setSortIndicatorShown(false);
+  view_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+  view_->setColumnWidth(0, 200);
+  view_->setColumnWidth(2, 74);
+  view_->setColumnWidth(3, 124);
+  view_->setColumnWidth(4, 54);
+  view_->setContextMenuPolicy(Qt::CustomContextMenu);
+  tableLay->addWidget(view_, 1);
+
+  // 3) 右侧：预览卡片（文件头信息 + 快捷操作 + 内容预览）
+  previewPanel_ = new QWidget(splitter_);
+  previewPanel_->setObjectName(QStringLiteral("sideCard"));
+  previewPanel_->setMinimumWidth(280);
+  auto* prevLay = new QVBoxLayout(previewPanel_);
+  prevLay->setContentsMargins(12, 12, 12, 12);
+  prevLay->setSpacing(10);
+
+  previewHeader_ = new QWidget(previewPanel_);
+  previewHeader_->setObjectName(QStringLiteral("previewHeader"));
+  auto* phLay = new QVBoxLayout(previewHeader_);
+  phLay->setContentsMargins(0, 0, 0, 8);
+  phLay->setSpacing(8);
+
+  auto* phTop = new QHBoxLayout();
+  phTop->setSpacing(10);
+  previewIconLabel_ = new QLabel(previewHeader_);
+  previewIconLabel_->setFixedSize(36, 36);
+  previewIconLabel_->setAlignment(Qt::AlignCenter);
+  auto* phMetaCol = new QVBoxLayout();
+  phMetaCol->setContentsMargins(0, 0, 0, 0);
+  phMetaCol->setSpacing(2);
+  previewTitleLabel_ = new QLabel(previewHeader_);
+  previewTitleLabel_->setObjectName(QStringLiteral("previewTitle"));
+  previewTitleLabel_->setWordWrap(true);
+  previewMetaLabel_ = new QLabel(previewHeader_);
+  previewMetaLabel_->setObjectName(QStringLiteral("previewMeta"));
+  previewMetaLabel_->setWordWrap(true);
+  phMetaCol->addWidget(previewTitleLabel_);
+  phMetaCol->addWidget(previewMetaLabel_);
+  phTop->addWidget(previewIconLabel_, 0, Qt::AlignTop);
+  phTop->addLayout(phMetaCol, 1);
+  phLay->addLayout(phTop);
+
+  auto* phBtns = new QHBoxLayout();
+  phBtns->setSpacing(6);
+  auto* openBtn = new QPushButton(tr("打开"), previewHeader_);
+  openBtn->setObjectName(QStringLiteral("actionPillPrimary"));
+  openBtn->setCursor(Qt::PointingHandCursor);
+  connect(openBtn, &QPushButton::clicked, this, [this] { openSelected(false); });
+  auto* folderBtn = new QPushButton(tr("所在文件夹"), previewHeader_);
+  folderBtn->setObjectName(QStringLiteral("actionPill"));
+  folderBtn->setCursor(Qt::PointingHandCursor);
+  connect(folderBtn, &QPushButton::clicked, this, [this] { openSelected(true); });
+  auto* copyBtn = new QPushButton(tr("复制路径"), previewHeader_);
+  copyBtn->setObjectName(QStringLiteral("actionPill"));
+  copyBtn->setCursor(Qt::PointingHandCursor);
+  connect(copyBtn, &QPushButton::clicked, this, [this] { copyPaths(); });
+  phBtns->addWidget(openBtn);
+  phBtns->addWidget(folderBtn);
+  phBtns->addWidget(copyBtn);
+  phBtns->addStretch(1);
+  phLay->addLayout(phBtns);
+  previewHeader_->setVisible(false);
+  prevLay->addWidget(previewHeader_);
+
+  previewStack_ = new QStackedWidget(previewPanel_);
   previewText_ = new QPlainTextEdit(previewStack_);
+  previewText_->setObjectName(QStringLiteral("previewText"));
   previewText_->setReadOnly(true);
+  QFont monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+  monoFont.setPointSize(10);
+  previewText_->setFont(monoFont);
   previewImage_ = new QLabel(previewStack_);
+  previewImage_->setObjectName(QStringLiteral("previewImage"));
   previewImage_->setAlignment(Qt::AlignCenter);
   previewInfo_ = new QLabel(previewStack_);
+  previewInfo_->setObjectName(QStringLiteral("previewInfo"));
   previewInfo_->setAlignment(Qt::AlignCenter);
   previewInfo_->setWordWrap(true);
+  previewInfo_->setMargin(16);
+  previewInfo_->setText(tr("选择一行查看预览"));
   previewStack_->addWidget(previewInfo_);
   previewStack_->addWidget(previewText_);
   previewStack_->addWidget(previewImage_);
-  previewDock_->setWidget(previewStack_);
-  previewStack_->setMinimumWidth(300);
-  previewText_->setMinimumWidth(300);
-  previewImage_->setMinimumWidth(300);
-  previewInfo_->setMinimumWidth(300);
-  addDockWidget(Qt::RightDockWidgetArea, previewDock_);
+  prevLay->addWidget(previewStack_, 1);
+
+  splitter_->addWidget(facetsPanel_);
+  splitter_->addWidget(tableCard);
+  splitter_->addWidget(previewPanel_);
+  splitter_->setStretchFactor(0, 0);
+  splitter_->setStretchFactor(1, 1);
+  splitter_->setStretchFactor(2, 0);
+  splitter_->setSizes({180, 720, 296});
+
+  bodyLay->addWidget(splitter_, 1);
+  rootLayout->addWidget(bodyHost, 1);
+  setCentralWidget(central);
+
+  connect(facetsToggleBtn_, &QToolButton::toggled, this, [this](bool on) {
+    facetsPanel_->setVisible(on);
+    if (on) updateFacets();
+  });
+  connect(previewToggleBtn_, &QToolButton::toggled, this, [this](bool on) {
+    previewPanel_->setVisible(on);
+    if (on) updatePreview();
+  });
   connect(view_->selectionModel(), &QItemSelectionModel::selectionChanged,
           this, [this] { updatePreview(); });
-  connect(previewDock_, &QDockWidget::visibilityChanged, this,
-          [this](bool) { updatePreview(); });
 
   // ---- 状态栏 ----
+  statusBar()->setSizeGripEnabled(false);
   leftStatus_ = new QLabel(this);
+  leftStatus_->setObjectName(QStringLiteral("statusLeft"));
   rightStatus_ = new QLabel(this);
+  rightStatus_->setObjectName(QStringLiteral("statusBadge"));
   statusBar()->addWidget(leftStatus_, 1);
   statusBar()->addPermanentWidget(rightStatus_);
   leftStatus_->setText(tr("⟳ 正在初始化…"));
@@ -366,8 +578,19 @@ void MainWindow::buildUi() {
   connect(debounce_, &QTimer::timeout, this, &MainWindow::onDebouncedSearch);
   connect(searchEdit_, &QLineEdit::returnPressed, this,
           &MainWindow::onReturnPressed);
-  for (auto* b : {pathBtn_, caseBtn_, wordBtn_, regexBtn_})
-    connect(b, &QToolButton::clicked, this, [this] { runSearch(); });
+
+  // 远程模式滚动到底部自动加载下一页
+  connect(view_->verticalScrollBar(), &QScrollBar::valueChanged, this,
+          [this](int val) {
+            if (!opt_.remote || remoteLoadingMore_ || remoteFirstPagePending_)
+              return;
+            if (!sock_ || sock_->state() != QLocalSocket::ConnectedState) return;
+            auto* sb = view_->verticalScrollBar();
+            if (sb->maximum() > 0 && val >= sb->maximum() - 20 &&
+                model_->rowCount() < remoteTotal_) {
+              sendRemoteSearch(model_->rowCount());
+            }
+          });
 
   connect(view_, &QTableView::doubleClicked, this,
           [this](const QModelIndex&) { openSelected(false); });
@@ -406,9 +629,14 @@ void MainWindow::buildUi() {
               sortCol_ = col;
               sortOrder_ = Qt::AscendingOrder;
             }
+            view_->horizontalHeader()->setSortIndicatorShown(true);
             view_->horizontalHeader()->setSortIndicator(sortCol_, sortOrder_);
-            model_->applySort(sortCol_, sortOrder_);
-            updateFacets();
+            if (opt_.remote) {
+              runRemoteSearch();
+            } else {
+              model_->applySort(sortCol_, sortOrder_);
+              updateFacets();
+            }
           });
 }
 
@@ -688,6 +916,8 @@ void MainWindow::setupHotkey() {
   hotkey_->start();
 }
 
+void MainWindow::toggleVisibility() { onHotkeyActivated(); }
+
 void MainWindow::onHotkeyActivated() {
   if (qEnvironmentVariableIsSet("KYSEARCH_HOTKEY_DEBUG"))
     std::fprintf(stderr, "[hotkey] activated, visible=%d -> %d\n", isVisible(),
@@ -709,27 +939,235 @@ void MainWindow::onHotkeyFailed(const QString& reason) {
 
 void MainWindow::applyTheme(int mode) {
   curTheme_ = mode;  // 托盘主题菜单勾选状态
-  if (mode == 2) {  // 深色
+  const bool dark = (mode == 2);
+  if (highlightDelegate_) highlightDelegate_->setDarkTheme(dark);
+  if (themeToggleBtn_)
+    themeToggleBtn_->setText(dark ? tr("浅色") : tr("深色"));
+  for (int i = 0; i < moreThemeActs_.size(); ++i)
+    moreThemeActs_[i]->setChecked(i == mode);
+
+  if (dark) {  // 现代深色（Slate Deep）
     QPalette p;
-    const QColor window(37, 37, 40), base(30, 30, 33), text(232, 232, 232);
-    const QColor dim(150, 150, 154), hl(48, 92, 160), btn(48, 48, 52);
+    const QColor window(17, 19, 24), base(26, 29, 36), text(237, 242, 247);
+    const QColor dim(148, 163, 184), hl(30, 58, 95), btn(36, 40, 50);
     p.setColor(QPalette::Window, window);
     p.setColor(QPalette::WindowText, text);
     p.setColor(QPalette::Base, base);
-    p.setColor(QPalette::AlternateBase, QColor(38, 38, 41));
+    p.setColor(QPalette::AlternateBase, QColor(30, 34, 43));
     p.setColor(QPalette::Text, text);
     p.setColor(QPalette::Button, btn);
     p.setColor(QPalette::ButtonText, text);
     p.setColor(QPalette::Highlight, hl);
-    p.setColor(QPalette::HighlightedText, Qt::white);
-    p.setColor(QPalette::ToolTipBase, window);
+    p.setColor(QPalette::HighlightedText, QColor(248, 250, 252));
+    p.setColor(QPalette::ToolTipBase, base);
     p.setColor(QPalette::ToolTipText, text);
     p.setColor(QPalette::PlaceholderText, dim);
     p.setColor(QPalette::Disabled, QPalette::Text, dim);
     QApplication::setPalette(p);
-  } else {
-    QApplication::setPalette(defaultPalette_);  // 浅色 / 跟随系统
+    qApp->setStyleSheet(QStringLiteral(
+        "QMainWindow, QDialog, QWidget#rootCanvas { background-color: #111318; color: #edf2f7; }"
+        "QWidget#topBar { background-color: #171a21; border-bottom: 1px solid #262b36; }"
+        "QFrame#vSep { background-color: #2a303d; }"
+        "QMenu { background-color: #1a1d24; color: #edf2f7; border: 1px solid #2e3442; border-radius: 8px; padding: 5px; }"
+        "QMenu::item { padding: 6px 20px; border-radius: 5px; }"
+        "QMenu::item:selected { background-color: #2563eb; color: #ffffff; }"
+        "QMenu::separator { height: 1px; background-color: #2a2f3a; margin: 4px 8px; }"
+        "QToolTip { background-color: #1f2430; color: #edf2f7; border: 1px solid #333a4a; padding: 4px 8px; border-radius: 5px; }"
+        "QLineEdit#searchInput {"
+        "  background-color: #111318; color: #f8fafc; border: 1.5px solid #2b3140;"
+        "  border-radius: 10px; padding: 6px 12px; selection-background-color: #3b82f6;"
+        "}"
+        "QLineEdit#searchInput:focus { border: 1.5px solid #3b82f6; background-color: #141820; }"
+        "QToolButton#modeToggle, QToolButton#utilToggle, QToolButton#utilBtn {"
+        "  background-color: #1e222b; color: #cbd5e1; border: 1px solid #2d3342;"
+        "  border-radius: 8px; padding: 4px 11px; font-weight: 500;"
+        "}"
+        "QToolButton#modeToggle:hover, QToolButton#utilToggle:hover, QToolButton#utilBtn:hover {"
+        "  background-color: #262b38; border-color: #3f475b; color: #f8fafc;"
+        "}"
+        "QToolButton#modeToggle:checked {"
+        "  background-color: #2563eb; color: #ffffff; border-color: #3b82f6;"
+        "}"
+        "QToolButton#utilToggle:checked {"
+        "  background-color: #1e2d4a; color: #93c5fd; border-color: #3b82f6;"
+        "}"
+        "QPushButton#catPill {"
+        "  background-color: #1c2029; color: #94a3b8; border: 1px solid #272c38;"
+        "  border-radius: 13px; padding: 4px 13px; font-size: 12px; font-weight: 500;"
+        "}"
+        "QPushButton#catPill:hover { background-color: #252b37; color: #e2e8f0; border-color: #384052; }"
+        "QPushButton#catPill:checked {"
+        "  background-color: #3b82f6; color: #ffffff; border-color: #3b82f6; font-weight: 600;"
+        "}"
+        "QSplitter#mainSplitter::handle { background-color: transparent; }"
+        "QWidget#sideCard, QWidget#tableCard {"
+        "  background-color: #1a1d24; border: 1px solid #282d38; border-radius: 10px;"
+        "}"
+        "QLabel#cardHeader {"
+        "  color: #94a3b8; font-weight: 600; font-size: 12px; padding: 2px 4px 4px 4px;"
+        "}"
+        "QListWidget#facetList {"
+        "  background-color: transparent; color: #cbd5e1; border: none; outline: 0;"
+        "}"
+        "QListWidget#facetList::item { padding: 6px 10px; border-radius: 6px; margin: 1px 0px; }"
+        "QListWidget#facetList::item:hover { background-color: #232834; color: #f8fafc; }"
+        "QListWidget#facetList::item:selected { background-color: #2563eb; color: #ffffff; }"
+        "QTableView#resultTable {"
+        "  background-color: #1a1d24; alternate-background-color: #1e222b;"
+        "  color: #edf2f7; border: none; border-radius: 9px;"
+        "  selection-background-color: #1e3a5f; selection-color: #f8fafc; outline: 0;"
+        "}"
+        "QTableView#resultTable::item { padding: 4px 8px; }"
+        "QTableView#resultTable::item:hover { background-color: #232936; }"
+        "QHeaderView::section {"
+        "  background-color: #161920; color: #94a3b8; border: none;"
+        "  border-bottom: 1px solid #282d38; padding: 8px 10px; font-weight: 600; font-size: 12px;"
+        "}"
+        "QHeaderView::section:hover { background-color: #1f2430; color: #edf2f7; }"
+        "QWidget#previewHeader { border-bottom: 1px solid #262b36; }"
+        "QLabel#previewTitle { color: #f8fafc; font-weight: 600; font-size: 13px; }"
+        "QLabel#previewMeta { color: #94a3b8; font-size: 11px; }"
+        "QPushButton#actionPillPrimary {"
+        "  background-color: #2563eb; color: #ffffff; border: none;"
+        "  border-radius: 6px; padding: 5px 12px; font-size: 12px; font-weight: 500;"
+        "}"
+        "QPushButton#actionPillPrimary:hover { background-color: #3b82f6; }"
+        "QPushButton#actionPill {"
+        "  background-color: #232834; color: #cbd5e1; border: 1px solid #303746;"
+        "  border-radius: 6px; padding: 4px 10px; font-size: 12px;"
+        "}"
+        "QPushButton#actionPill:hover { background-color: #2c3342; color: #f8fafc; }"
+        "QPlainTextEdit#previewText {"
+        "  background-color: #13161c; color: #e2e8f0; border: 1px solid #252a35;"
+        "  border-radius: 8px; padding: 8px;"
+        "}"
+        "QLabel#previewInfo, QLabel#previewImage {"
+        "  color: #94a3b8; background-color: #13161c; border: 1px solid #252a35; border-radius: 8px;"
+        "}"
+        "QStatusBar {"
+        "  background-color: #14171d; color: #94a3b8; border-top: 1px solid #242934;"
+        "  min-height: 28px; padding: 2px 12px;"
+        "}"
+        "QLabel#statusLeft { color: #94a3b8; font-size: 12px; }"
+        "QLabel#statusBadge {"
+        "  background-color: #1f2532; color: #93c5fd; border: 1px solid #2c3548;"
+        "  border-radius: 10px; padding: 2px 10px; font-size: 12px; font-weight: 500;"
+        "}"
+        "QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }"
+        "QScrollBar::handle:vertical { background: #333a4a; border-radius: 4px; min-height: 28px; }"
+        "QScrollBar::handle:vertical:hover { background: #475269; }"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+        "QScrollBar:horizontal { background: transparent; height: 8px; margin: 2px; }"
+        "QScrollBar::handle:horizontal { background: #333a4a; border-radius: 4px; min-width: 28px; }"
+        "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }"));
+  } else {  // 现代浅色（Spotlight / Fluent Light）
+    QPalette p = defaultPalette_;
+    p.setColor(QPalette::Window, QColor(243, 245, 249));
+    p.setColor(QPalette::WindowText, QColor(15, 23, 42));
+    p.setColor(QPalette::Base, QColor(255, 255, 255));
+    p.setColor(QPalette::AlternateBase, QColor(248, 250, 252));
+    p.setColor(QPalette::Text, QColor(15, 23, 42));
+    p.setColor(QPalette::Highlight, QColor(219, 234, 254));
+    p.setColor(QPalette::HighlightedText, QColor(30, 58, 138));
+    QApplication::setPalette(p);
+    qApp->setStyleSheet(QStringLiteral(
+        "QMainWindow, QDialog, QWidget#rootCanvas { background-color: #f3f5f9; color: #0f172a; }"
+        "QWidget#topBar { background-color: #ffffff; border-bottom: 1px solid #e2e8f0; }"
+        "QFrame#vSep { background-color: #e2e8f0; }"
+        "QMenu { background-color: #ffffff; color: #0f172a; border: 1px solid #cbd5e1; border-radius: 8px; padding: 5px; }"
+        "QMenu::item { padding: 6px 20px; border-radius: 5px; }"
+        "QMenu::item:selected { background-color: #2563eb; color: #ffffff; }"
+        "QMenu::separator { height: 1px; background-color: #e2e8f0; margin: 4px 8px; }"
+        "QToolTip { background-color: #0f172a; color: #f8fafc; border: none; padding: 4px 8px; border-radius: 5px; }"
+        "QLineEdit#searchInput {"
+        "  background-color: #f8fafc; color: #0f172a; border: 1.5px solid #cbd5e1;"
+        "  border-radius: 10px; padding: 6px 12px; selection-background-color: #2563eb;"
+        "}"
+        "QLineEdit#searchInput:focus { border: 1.5px solid #2563eb; background-color: #ffffff; }"
+        "QToolButton#modeToggle, QToolButton#utilToggle, QToolButton#utilBtn {"
+        "  background-color: #f8fafc; color: #334155; border: 1px solid #d5dde8;"
+        "  border-radius: 8px; padding: 4px 11px; font-weight: 500;"
+        "}"
+        "QToolButton#modeToggle:hover, QToolButton#utilToggle:hover, QToolButton#utilBtn:hover {"
+        "  background-color: #eef2f7; border-color: #94a3b8; color: #0f172a;"
+        "}"
+        "QToolButton#modeToggle:checked {"
+        "  background-color: #2563eb; color: #ffffff; border-color: #1d4ed8;"
+        "}"
+        "QToolButton#utilToggle:checked {"
+        "  background-color: #eff6ff; color: #1d4ed8; border-color: #93c5fd;"
+        "}"
+        "QPushButton#catPill {"
+        "  background-color: #f1f5f9; color: #475569; border: 1px solid transparent;"
+        "  border-radius: 13px; padding: 4px 13px; font-size: 12px; font-weight: 500;"
+        "}"
+        "QPushButton#catPill:hover { background-color: #e2e8f0; color: #0f172a; }"
+        "QPushButton#catPill:checked {"
+        "  background-color: #2563eb; color: #ffffff; font-weight: 600;"
+        "}"
+        "QSplitter#mainSplitter::handle { background-color: transparent; }"
+        "QWidget#sideCard, QWidget#tableCard {"
+        "  background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px;"
+        "}"
+        "QLabel#cardHeader {"
+        "  color: #64748b; font-weight: 600; font-size: 12px; padding: 2px 4px 4px 4px;"
+        "}"
+        "QListWidget#facetList {"
+        "  background-color: transparent; color: #334155; border: none; outline: 0;"
+        "}"
+        "QListWidget#facetList::item { padding: 6px 10px; border-radius: 6px; margin: 1px 0px; }"
+        "QListWidget#facetList::item:hover { background-color: #f1f5f9; color: #0f172a; }"
+        "QListWidget#facetList::item:selected { background-color: #2563eb; color: #ffffff; }"
+        "QTableView#resultTable {"
+        "  background-color: #ffffff; alternate-background-color: #f9fbfd;"
+        "  color: #0f172a; border: none; border-radius: 9px;"
+        "  selection-background-color: #dbeafe; selection-color: #1e3a8a; outline: 0;"
+        "}"
+        "QTableView#resultTable::item { padding: 4px 8px; }"
+        "QTableView#resultTable::item:hover { background-color: #f1f5f9; }"
+        "QHeaderView::section {"
+        "  background-color: #f8fafc; color: #475569; border: none;"
+        "  border-bottom: 1px solid #e2e8f0; padding: 8px 10px; font-weight: 600; font-size: 12px;"
+        "}"
+        "QHeaderView::section:hover { background-color: #f1f5f9; color: #0f172a; }"
+        "QWidget#previewHeader { border-bottom: 1px solid #edf2f7; }"
+        "QLabel#previewTitle { color: #0f172a; font-weight: 600; font-size: 13px; }"
+        "QLabel#previewMeta { color: #64748b; font-size: 11px; }"
+        "QPushButton#actionPillPrimary {"
+        "  background-color: #2563eb; color: #ffffff; border: none;"
+        "  border-radius: 6px; padding: 5px 12px; font-size: 12px; font-weight: 500;"
+        "}"
+        "QPushButton#actionPillPrimary:hover { background-color: #1d4ed8; }"
+        "QPushButton#actionPill {"
+        "  background-color: #f1f5f9; color: #334155; border: 1px solid #e2e8f0;"
+        "  border-radius: 6px; padding: 4px 10px; font-size: 12px;"
+        "}"
+        "QPushButton#actionPill:hover { background-color: #e2e8f0; color: #0f172a; }"
+        "QPlainTextEdit#previewText {"
+        "  background-color: #f8fafc; color: #1e293b; border: 1px solid #e2e8f0;"
+        "  border-radius: 8px; padding: 8px;"
+        "}"
+        "QLabel#previewInfo, QLabel#previewImage {"
+        "  color: #64748b; background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;"
+        "}"
+        "QStatusBar {"
+        "  background-color: #ffffff; color: #64748b; border-top: 1px solid #e2e8f0;"
+        "  min-height: 28px; padding: 2px 12px;"
+        "}"
+        "QLabel#statusLeft { color: #64748b; font-size: 12px; }"
+        "QLabel#statusBadge {"
+        "  background-color: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe;"
+        "  border-radius: 10px; padding: 2px 10px; font-size: 12px; font-weight: 500;"
+        "}"
+        "QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }"
+        "QScrollBar::handle:vertical { background: #cbd5e1; border-radius: 4px; min-height: 28px; }"
+        "QScrollBar::handle:vertical:hover { background: #94a3b8; }"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+        "QScrollBar:horizontal { background: transparent; height: 8px; margin: 2px; }"
+        "QScrollBar::handle:horizontal { background: #cbd5e1; border-radius: 4px; min-width: 28px; }"
+        "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }"));
   }
+  if (view_) view_->viewport()->update();
 }
 
 void MainWindow::saveHistory(const QString& text) {
@@ -848,7 +1286,60 @@ void MainWindow::onDebouncedSearch() {
   runSearch();
 }
 
+void MainWindow::updateHighlightTerms() {
+  if (!highlightDelegate_) return;
+  QStringList terms;
+  if (!regexBtn_->isChecked()) {
+    const QString raw = searchEdit_->text();
+    QStringList tokens;
+    QString cur;
+    for (const QChar ch : raw) {
+      if (ch.isSpace()) {
+        if (!cur.isEmpty()) { tokens.append(cur); cur.clear(); }
+      } else {
+        cur.append(ch);
+      }
+    }
+    if (!cur.isEmpty()) tokens.append(cur);
+    static const QStringList kSkipFilters = {
+        QStringLiteral("ext:"), QStringLiteral("size:"),
+        QStringLiteral("dm:"), QStringLiteral("type:"),
+        QStringLiteral("content:")};
+    static const QStringList kValueFilters = {
+        QStringLiteral("file:"), QStringLiteral("folder:"),
+        QStringLiteral("dir:"), QStringLiteral("path:")};
+    for (QString tok : tokens) {
+      if (tok.startsWith(QLatin1Char('!'))) continue;
+      const QString low = tok.toLower();
+      bool skip = false;
+      for (const QString& pf : kSkipFilters) {
+        if (low.startsWith(pf)) { skip = true; break; }
+      }
+      if (skip) continue;
+      for (const QString& pf : kValueFilters) {
+        if (low.startsWith(pf)) {
+          tok = tok.mid(pf.size());
+          break;
+        }
+      }
+      for (QString part : tok.split(QLatin1Char('|'))) {
+        part.remove(QLatin1Char('('));
+        part.remove(QLatin1Char(')'));
+        part.remove(QLatin1Char('*'));
+        part.remove(QLatin1Char('?'));
+        part.remove(QLatin1Char('"'));
+        part.remove(QLatin1Char('\''));
+        if (!part.isEmpty()) terms.append(part);
+      }
+    }
+  }
+  highlightDelegate_->setTerms(terms, pathBtn_->isChecked(),
+                               caseBtn_->isChecked());
+  if (view_) view_->viewport()->update();
+}
+
 void MainWindow::runSearch() {
+  updateHighlightTerms();
   if (opt_.remote) {
     runRemoteSearch();
     return;
@@ -887,7 +1378,7 @@ void MainWindow::runSearch() {
         [this, gen, ms, qtext, res = std::move(res)]() mutable {
           if (gen != searchGen_.load()) return;  // 过期结果丢弃
           model_->setResults(std::move(res));
-          model_->applySort(sortCol_, sortOrder_);
+          if (sortCol_ >= 0) model_->applySort(sortCol_, sortOrder_);
           rightStatus_->setText(
               tr("命中 %1 · %2 ms").arg(model_->rowCount()).arg(ms));
           if (qEnvironmentVariableIsSet("KYSEARCH_GUI_DEBUG"))
@@ -910,16 +1401,42 @@ void MainWindow::runSearch() {
 
 // ---------------- 远程模式（kysearchd）----------------
 
-void MainWindow::runRemoteSearch() {
+void MainWindow::runRemoteSearch() { sendRemoteSearch(0); }
+
+void MainWindow::sendRemoteSearch(int offset) {
   if (!sock_ || sock_->state() != QLocalSocket::ConnectedState) return;
   QString f;
   if (pathBtn_->isChecked()) f += 'p';
   if (caseBtn_->isChecked()) f += 'c';
   if (wordBtn_->isChecked()) f += 'w';
   if (regexBtn_->isChecked()) f += 'r';
-  const QString cmd = QString("SEARCH\t%1\t0\t%2\t%3\n")
-                          .arg(f.isEmpty() ? "-" : f)
-                          .arg(5000)
+  const char* colName = "relevance";
+  if (sortCol_ >= 0) {
+    switch (sortCol_) {
+      case ResultModel::ColPath: colName = "path"; break;
+      case ResultModel::ColSize: colName = "size"; break;
+      case ResultModel::ColMtime: colName = "mtime"; break;
+      case ResultModel::ColType: colName = "type"; break;
+      default: colName = "name"; break;
+    }
+  }
+  const quint64 reqId = ++remoteReqId_;
+  if (offset == 0) {
+    remoteTotal_ = 0;
+    remoteFirstPagePending_ = true;
+    remoteLoadingMore_ = false;
+  } else {
+    remoteLoadingMore_ = true;
+  }
+  const QString cmd = QStringLiteral("SEARCH2\t%1\t%2\t%3\t%4\t%5\t%6\t%7\n")
+                          .arg(reqId)
+                          .arg(f.isEmpty() ? QStringLiteral("-") : f)
+                          .arg(QLatin1String(colName))
+                          .arg(sortOrder_ == Qt::AscendingOrder
+                                   ? QStringLiteral("asc")
+                                   : QStringLiteral("desc"))
+                          .arg(offset)
+                          .arg(remoteLimit_)
                           .arg(effectiveQuery());
   remoteRows_.clear();
   remoteTimer_.start();
@@ -928,11 +1445,21 @@ void MainWindow::runRemoteSearch() {
 
 void MainWindow::onRemoteConnected() {
   if (reconnectTimer_) reconnectTimer_->stop();
+  if (pingTimer_) pingTimer_->start();
+  sockBuf_.clear();
+  remoteRows_.clear();
+  remoteActiveReqId_ = 0;
+  remoteLoadingMore_ = false;
+  remoteFirstPagePending_ = false;
   sock_->write("STATUS\n");  // 拿后端/条目信息展示；后续查询独立解析
-  if (!searchEdit_->text().isEmpty()) runRemoteSearch();
+  if (!effectiveQuery().isEmpty()) runRemoteSearch();
 }
 
 void MainWindow::onRemoteDisconnected() {
+  if (pingTimer_) pingTimer_->stop();
+  remoteLoadingMore_ = false;
+  remoteFirstPagePending_ = false;
+  remoteActiveReqId_ = 0;
   leftStatus_->setText(tr("✗ 守护进程已断开（自动重连中…）"));
   if (reconnectTimer_) reconnectTimer_->start();
 }
@@ -952,9 +1479,12 @@ void MainWindow::onRemoteReadyRead() {
     sockBuf_.remove(0, nl + 1);
     if (line.endsWith('\r')) line.chop(1);
 
-    if (line.startsWith("OK ")) {  // STATUS 或 SEARCH 的 OK 行
+    if (line == QLatin1String("PONG") || line == QLatin1String("OK")) {
+      continue;  // 保活 PONG 或 RESCAN OK
+    }
+    if (line.startsWith(QLatin1String("OK "))) {  // STATUS 或 SEARCH2 的 OK 行
       const QString rest = line.mid(3);
-      if (rest.contains("backend=")) {
+      if (rest.contains(QLatin1String("backend="))) {
         QHash<QString, QString> kv;
         for (const auto& p : rest.split(' ')) {
           auto e = p.split('=');
@@ -964,38 +1494,92 @@ void MainWindow::onRemoteReadyRead() {
             tr("● 守护进程模式：%1 条目 · 监控 %2（实时索引）")
                 .arg(kv.value("entries"))
                 .arg(kv.value("backend")));
+      } else {
+        // SEARCH2: OK <req_id> <total>
+        const int sp = rest.indexOf(' ');
+        if (sp > 0) {
+          bool ok1 = false, ok2 = false;
+          const quint64 rid = rest.left(sp).toULongLong(&ok1);
+          const qint64 tot = rest.mid(sp + 1).trimmed().toLongLong(&ok2);
+          if (ok1 && ok2) {
+            remoteActiveReqId_ = rid;
+            if (rid == remoteReqId_) {
+              remoteTotal_ = tot;
+              remoteRows_.clear();
+            }
+          }
+        }
       }
-      continue;  // SEARCH 的 OK count 行无需处理（以 END 汇总）
+      continue;
     }
-    if (line == "END") {
-      model_->setRemoteResults(std::move(remoteRows_));
+    if (line == QLatin1String("END") || line.startsWith(QLatin1String("END "))) {
+      quint64 endRid = remoteActiveReqId_;
+      if (line.size() > 4) {
+        bool ok = false;
+        const quint64 parsed = line.mid(4).trimmed().toULongLong(&ok);
+        if (ok) endRid = parsed;
+      }
+      if (endRid != remoteReqId_) {
+        remoteActiveReqId_ = 0;
+        continue;  // 过期请求响应，丢弃
+      }
+      if (remoteLoadingMore_) {
+        model_->appendRemoteResults(std::move(remoteRows_));
+      } else {
+        model_->setRemoteResults(std::move(remoteRows_));
+      }
       remoteRows_.clear();
-      model_->applySort(sortCol_, sortOrder_);
-      rightStatus_->setText(tr("命中 %1 · %2 ms · 实时索引")
-                                .arg(model_->rowCount())
-                                .arg(remoteTimer_.elapsed()));
+      remoteLoadingMore_ = false;
+      remoteFirstPagePending_ = false;
+      remoteActiveReqId_ = 0;
+      const int shown = model_->rowCount();
+      const qint64 elapsed = remoteTimer_.elapsed();
+      if (remoteTotal_ > shown) {
+        rightStatus_->setText(
+            tr("命中 %1（显示前 %2）· %3 ms · 实时索引")
+                .arg(remoteTotal_)
+                .arg(shown)
+                .arg(elapsed));
+      } else {
+        rightStatus_->setText(tr("命中 %1 · %2 ms · 实时索引")
+                                  .arg(remoteTotal_)
+                                  .arg(elapsed));
+      }
       if (qEnvironmentVariableIsSet("KYSEARCH_GUI_DEBUG"))
-        std::fprintf(stderr, "[gui] remote query='%s' hits=%d\n",
-                     effectiveQuery().toUtf8().constData(), model_->rowCount());
+        std::fprintf(stderr, "[gui] remote query='%s' hits=%lld shown=%d\n",
+                     effectiveQuery().toUtf8().constData(),
+                     (long long)remoteTotal_, shown);
       updateFacets();
+      if (pendingSelectRow_ >= 0 && pendingSelectRow_ < model_->rowCount()) {
+        view_->selectRow(pendingSelectRow_);
+        view_->setFocus();
+        pendingSelectRow_ = -1;
+      }
       continue;
     }
-    if (line.startsWith("ERR")) {
+    if (line.startsWith(QLatin1String("ERR"))) {
       rightStatus_->setText(line);
+      remoteLoadingMore_ = false;
+      remoteFirstPagePending_ = false;
       continue;
     }
-    // 结果行：F|D<TAB>size<TAB>mtime_sec<TAB>path
-    auto parts = line.split('\t');
-    if (parts.size() == 4) {
+    // 结果行：F|D<TAB>size<TAB>mtime_sec<TAB>path（仅在当前 req_id 匹配时累积）
+    if (remoteActiveReqId_ != remoteReqId_) continue;
+    const int t1 = line.indexOf('\t');
+    const int t2 = t1 >= 0 ? line.indexOf('\t', t1 + 1) : -1;
+    const int t3 = t2 >= 0 ? line.indexOf('\t', t2 + 1) : -1;
+    if (t3 >= 0) {
       ResultModel::RemoteRow row;
-      row.type = parts[0];
+      row.type = line.left(t1);
       // 保留原始字节数排序（原存格式化串"1.2 MB"导致 toLongLong 只取到 1）
-      row.sizeBytes = parts[1].toLongLong();
-      row.size = parts[0] == "D" ? "-" : human_size_q(row.sizeBytes);
-      row.mtime = QDateTime::fromSecsSinceEpoch(parts[2].toLongLong())
-                      .toString("yyyy-MM-dd hh:mm");
-      row.path = parts[3];
-      row.name = parts[3].section('/', -1);
+      row.sizeBytes = line.mid(t1 + 1, t2 - t1 - 1).toLongLong();
+      row.size = row.type == QLatin1String("D") ? QStringLiteral("-")
+                                                : human_size_q(row.sizeBytes);
+      row.mtime = QDateTime::fromSecsSinceEpoch(
+                      line.mid(t2 + 1, t3 - t2 - 1).toLongLong())
+                      .toString(QStringLiteral("yyyy-MM-dd hh:mm"));
+      row.path = line.mid(t3 + 1);
+      row.name = row.path.section('/', -1);
       remoteRows_.push_back(std::move(row));
     }
   }
@@ -1069,7 +1653,7 @@ void MainWindow::trashSelected() {
 }
 
 void MainWindow::updateFacets() {
-  if (!facetsDock_ || !facetsDock_->isVisible()) return;
+  if (!facetsPanel_ || !facetsPanel_->isVisible()) return;
   const int n = model_->rowCount();
   facetList_->clear();
   if (n > 50000) {  // 超大结果集跳过聚合并提示
@@ -1142,50 +1726,150 @@ void MainWindow::applyFacet(const QString& syntax) {
   searchEdit_->setText(text.isEmpty() ? syntax : text + " " + syntax);
 }
 
+void MainWindow::startPreviewWorker() {
+  previewThread_ = std::thread([this] {
+    static const char* kText[] = {
+        "txt", "md", "log", "csv", "json", "xml", "html", "htm", "ini", "conf",
+        "yaml", "yml", "c", "h", "cpp", "hpp", "cc", "py", "java", "go", "rs",
+        "js", "ts", "sh", "cmake", "sql", "vue", "css", "toml", "gradle",
+        "properties"};
+    static const char* kImg[] = {"png", "jpg", "jpeg", "bmp", "gif", "webp"};
+    auto in_list = [](const QString& ext, const char* const* l, size_t n) {
+      for (size_t i = 0; i < n; ++i)
+        if (ext == QLatin1String(l[i])) return true;
+      return false;
+    };
+
+    for (;;) {
+      QString path;
+      int gen = 0;
+      {
+        std::unique_lock<std::mutex> lk(previewMtx_);
+        previewCv_.wait(lk, [this] { return previewStop_ || previewHasJob_; });
+        if (previewStop_) break;
+        path = previewJobPath_;
+        gen = previewJobGen_;
+        previewHasJob_ = false;
+      }
+      if (gen != previewGen_.load() || shuttingDown_) continue;
+
+      const QFileInfo fi(path);
+      const QString ext = fi.suffix().toLower();
+      int kind = 0;  // 0=info, 1=text, 2=image
+      QString textContent;
+      QImage imageContent;
+
+      if (in_list(ext, kText, sizeof kText / sizeof kText[0]) &&
+          fi.size() <= 1024 * 1024) {
+        QFile f(path);
+        if (f.open(QIODevice::ReadOnly)) {
+          const QByteArray data = f.read(256 * 1024);
+          textContent = QString::fromUtf8(data);
+          kind = 1;
+        }
+      } else if (in_list(ext, kImg, sizeof kImg / sizeof kImg[0])) {
+        QImage img(path);
+        if (!img.isNull()) {
+          imageContent = img.scaled(360, 360, Qt::KeepAspectRatio,
+                                    Qt::SmoothTransformation);
+          kind = 2;
+        }
+      } else if (ext == QLatin1String("pdf")) {
+        const QString pdftoppm =
+            QStandardPaths::findExecutable(QStringLiteral("pdftoppm"));
+        if (!pdftoppm.isEmpty()) {
+          const QString prefix =
+              QDir::tempPath() +
+              QStringLiteral("/kysearch_pdf_%1_%2")
+                  .arg(QCoreApplication::applicationPid())
+                  .arg(gen);
+          QProcess proc;
+          proc.start(pdftoppm,
+                     {QStringLiteral("-png"), QStringLiteral("-f"),
+                      QStringLiteral("1"), QStringLiteral("-l"),
+                      QStringLiteral("1"), QStringLiteral("-singlefile"),
+                      QStringLiteral("-scale-to"), QStringLiteral("480"),
+                      path, prefix});
+          if (proc.waitForFinished(5000) && proc.exitCode() == 0) {
+            const QString pngPath = prefix + QStringLiteral(".png");
+            QImage img(pngPath);
+            QFile::remove(pngPath);
+            if (!img.isNull()) {
+              imageContent = img.scaled(360, 480, Qt::KeepAspectRatio,
+                                        Qt::SmoothTransformation);
+              kind = 2;
+            }
+          } else {
+            proc.kill();
+            proc.waitForFinished(500);
+            QFile::remove(prefix + QStringLiteral(".png"));
+          }
+        }
+      }
+
+      if (gen != previewGen_.load() || shuttingDown_) continue;
+
+      QString infoText;
+      if (kind == 0) {
+        infoText = tr("%1\n%2\n大小：%3\n修改：%4\n\n（此类型无预览，双击打开）")
+                       .arg(fi.fileName())
+                       .arg(fi.absolutePath())
+                       .arg(human_size_q(fi.size()))
+                       .arg(fi.lastModified().toString(
+                           QStringLiteral("yyyy-MM-dd hh:mm")));
+      }
+      QMetaObject::invokeMethod(
+          this,
+          [this, gen, kind, textContent, imageContent, infoText]() {
+            if (gen != previewGen_.load() || shuttingDown_) return;
+            if (kind == 1) {
+              previewText_->setPlainText(textContent);
+              previewStack_->setCurrentWidget(previewText_);
+            } else if (kind == 2 && !imageContent.isNull()) {
+              previewImage_->setPixmap(QPixmap::fromImage(imageContent));
+              previewStack_->setCurrentWidget(previewImage_);
+            } else {
+              previewInfo_->setText(infoText);
+              previewStack_->setCurrentWidget(previewInfo_);
+            }
+          },
+          Qt::QueuedConnection);
+    }
+  });
+}
+
 void MainWindow::updatePreview() {
-  if (!previewDock_) return;
-  if (!previewDock_->isVisible()) return;  // 不可见时跳过（重开后由信号刷新）
+  if (!previewPanel_ || !previewPanel_->isVisible()) return;
   auto rows = view_->selectionModel()->selectedRows(0);
   if (rows.isEmpty()) {
+    ++previewGen_;
+    previewHeader_->setVisible(false);
     previewStack_->setCurrentWidget(previewInfo_);
     previewInfo_->setText(tr("选择一行查看预览"));
     return;
   }
-  const QString path = model_->rowPath(rows.first().row());
+  const int row = rows.first().row();
+  const QString path = model_->rowPath(row);
   const QFileInfo fi(path);
-  const QString ext = fi.suffix().toLower();
-  static const char* kText[] = {"txt", "md",  "log", "csv", "json",
-                                "xml", "html", "htm", "ini", "conf",
-                                "yaml", "yml", "c",  "h",  "cpp"};
-  static const char* kImg[] = {"png", "jpg", "jpeg", "bmp", "gif", "webp"};
-  auto in_list = [&](const char* const* l, size_t n) {
-    for (size_t i = 0; i < n; ++i)
-      if (ext == l[i]) return true;
-    return false;
-  };
-  if (in_list(kText, sizeof kText / sizeof kText[0]) && fi.size() <= 1024 * 1024) {
-    QFile f(path);
-    if (f.open(QIODevice::ReadOnly)) {
-      QByteArray data = f.read(256 * 1024);
-      previewText_->setPlainText(QString::fromUtf8(data));
-      previewStack_->setCurrentWidget(previewText_);
-      return;
-    }
-  } else if (in_list(kImg, sizeof kImg / sizeof kImg[0])) {
-    QPixmap pm(path);
-    if (!pm.isNull()) {
-      previewImage_->setPixmap(
-          pm.scaled(360, 360, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-      previewStack_->setCurrentWidget(previewImage_);
-      return;
-    }
+  previewHeader_->setVisible(true);
+  previewTitleLabel_->setText(fi.fileName().isEmpty() ? path : fi.fileName());
+  const QString sizeStr = fi.isDir() ? tr("文件夹") : human_size_q(fi.size());
+  previewMetaLabel_->setText(
+      tr("%1 · %2").arg(sizeStr).arg(
+          fi.lastModified().toString(QStringLiteral("yyyy-MM-dd hh:mm"))));
+  const QIcon ic =
+      model_->data(model_->index(row, ResultModel::ColName), Qt::DecorationRole)
+          .value<QIcon>();
+  previewIconLabel_->setPixmap(ic.pixmap(32, 32));
+
+  const int gen = ++previewGen_;
+  {
+    std::lock_guard<std::mutex> lk(previewMtx_);
+    previewJobPath_ = path;
+    previewJobGen_ = gen;
+    previewHasJob_ = true;
   }
-  previewInfo_->setText(tr("%1\n%2\n大小：%3\n修改：%4\n\n（此类型无预览，双击打开）")
-                            .arg(fi.fileName())
-                            .arg(fi.absolutePath())
-                            .arg(human_size_q(fi.size()))
-                            .arg(fi.lastModified().toString("yyyy-MM-dd hh:mm")));
-  previewStack_->setCurrentWidget(previewInfo_);
+  previewCv_.notify_one();
 }
 
 void MainWindow::exportCsv() {
@@ -1249,6 +1933,7 @@ void MainWindow::openSettings() {
   auto* excludeEdit = new QLineEdit(&dlg);
   auto* contentEdit = new QLineEdit(&dlg);
   auto* autostartBox = new QCheckBox(tr("开机自动启动界面（托盘+热键）"), &dlg);
+  auto* removableBox = new QCheckBox(tr("自动索引外接存储（U盘/移动硬盘）"), &dlg);
   QSettings st;
 #if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
   const auto skipEmpty = Qt::SkipEmptyParts;
@@ -1276,10 +1961,12 @@ void MainWindow::openSettings() {
   contentEdit->setText(st.value("content_roots").toString());
   autostartBox->setChecked(QFile::exists(
       QDir::homePath() + "/.config/autostart/kysearch-gui.desktop"));
+  removableBox->setChecked(st.value("auto_index_removable", false).toBool());
   form->addRow(tr("索引根目录（多个，全部实时监控）"), rootsRow);
   form->addRow(tr("排除目录名（逗号分隔）"), excludeEdit);
   form->addRow(tr("全文索引根（空=关闭）"), contentEdit);
   form->addRow("", autostartBox);
+  form->addRow("", removableBox);
   auto* btns = new QDialogButtonBox(QDialogButtonBox::Save |
                                     QDialogButtonBox::Cancel, &dlg);
   form->addRow(btns);
@@ -1298,6 +1985,7 @@ void MainWindow::openSettings() {
   st.setValue("roots", rootsCsv);
   st.setValue("exclude", excludeEdit->text());
   st.setValue("content_roots", contentEdit->text());
+  st.setValue("auto_index_removable", removableBox->isChecked());
   // 写守护进程配置
   QDir().mkpath(QDir::homePath() + "/.config/kysearch");
   QFile cf(QDir::homePath() + "/.config/kysearch/kysearchd.conf");
@@ -1309,6 +1997,8 @@ void MainWindow::openSettings() {
       ts << "exclude=" << excludeEdit->text() << "\n";
     if (!contentEdit->text().isEmpty())
       ts << "content-roots=" << contentEdit->text() << "\n";
+    ts << "auto-index-removable="
+       << (removableBox->isChecked() ? "true" : "false") << "\n";
   }
   // 开机自启（与托盘菜单共用同一实现）
   set_gui_autostart(autostartBox->isChecked());

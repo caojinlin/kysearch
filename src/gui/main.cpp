@@ -1,18 +1,37 @@
 // kysearch-gui 入口
 // 常规：kysearch-gui [--db P] [--root P] [--theme 0|1|2]
 // 远程：kysearch-gui --remote [--socket P]
+// 单实例唤起（Wayland/UKUI 快捷键）：kysearch-gui --toggle
 // 自动化截图：--query TEXT --screenshot out.png
 #include <QApplication>
 #include <QCoreApplication>
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFileInfo>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QScreen>
+#include <QTimer>
 #include <cstdio>
 #include <cstring>
-#include <QTimer>
-#include <QScreen>
 
 #include "gui/mainwindow.h"
+
+#ifndef KYSEARCH_VERSION_STR
+#define KYSEARCH_VERSION_STR "0.3.0"
+#endif
+
+namespace {
+
+QString guiInstanceSocketPath() {
+  const QString xdg = qEnvironmentVariable("XDG_RUNTIME_DIR");
+  if (!xdg.isEmpty()) return xdg + QStringLiteral("/kysearch-gui.sock");
+  const QString dir = QDir::homePath() + QStringLiteral("/.cache/kysearch");
+  QDir().mkpath(dir);
+  return dir + QStringLiteral("/gui.sock");
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
   // --reveal 轻量路径：无显示环境也能用（QCoreApplication 即可）
@@ -27,23 +46,39 @@ int main(int argc, char** argv) {
   }
   QApplication app(argc, argv);
   QApplication::setApplicationName(QStringLiteral("kysearch"));
-  QApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+  QApplication::setApplicationVersion(QStringLiteral(KYSEARCH_VERSION_STR));
   QApplication::setQuitOnLastWindowClosed(true);
 
   QCommandLineParser p;
   p.setApplicationDescription(QStringLiteral("麒麟快搜 · KySearch"));
   p.addHelpOption();
+  p.addVersionOption();
   QCommandLineOption dbOpt("db", "索引快照路径（默认 ~/.cache/kysearch/index.bin）", "path");
   QCommandLineOption rootOpt("root", "无快照时扫描的根目录（默认 $HOME）", "path");
-  QCommandLineOption remoteOpt("remote", "连接 kysearchd 守护进程（实时索引）");
+  QCommandLineOption remoteOpt("remote", "强制连接 kysearchd 守护进程（实时索引）");
+  QCommandLineOption localOpt("local", "强制本地快照模式，不连接守护进程");
   QCommandLineOption socketOpt("socket", "守护进程 socket 路径", "path");
   QCommandLineOption themeOpt("theme", "主题：0 跟随系统 1 浅色 2 深色", "n");
   QCommandLineOption queryOpt("query", "初始搜索词", "text");
   QCommandLineOption shotOpt("screenshot", "渲染后截图保存并退出（自动化测试）", "path");
   QCommandLineOption selOpt("select-row", "搜索后选中第 N 行（0 起，配合预览截图）", "n");
   QCommandLineOption revealOpt("reveal", "在文件管理器中打开所在文件夹并选中该文件", "path");
-  p.addOptions({dbOpt, rootOpt, remoteOpt, socketOpt, themeOpt, queryOpt, shotOpt, selOpt, revealOpt});
+  QCommandLineOption toggleOpt("toggle", "切换已有搜索窗口的显示/隐藏（Wayland/UKUI 快捷键绑定用）");
+  p.addOptions({dbOpt, rootOpt, remoteOpt, localOpt, socketOpt, themeOpt,
+                queryOpt, shotOpt, selOpt, revealOpt, toggleOpt});
   p.process(app);
+
+  const QString guiSock = guiInstanceSocketPath();
+  if (p.isSet(toggleOpt)) {
+    QLocalSocket s;
+    s.connectToServer(guiSock);
+    if (s.waitForConnected(300)) {
+      s.write("TOGGLE\n");
+      s.waitForBytesWritten(300);
+      s.disconnectFromServer();
+      return 0;
+    }
+  }
 
   MainWindow::Options mo;
   mo.dbPath = p.value(dbOpt);
@@ -52,7 +87,6 @@ int main(int argc, char** argv) {
     QDir().mkpath(QFileInfo(mo.dbPath).absolutePath());
   }
   mo.root = p.value(rootOpt).isEmpty() ? QDir::homePath() : p.value(rootOpt);
-  mo.remote = p.isSet(remoteOpt);
   const QString xdg = qEnvironmentVariable("XDG_RUNTIME_DIR");
   mo.socket = p.value(socketOpt).isEmpty()
                   ? (xdg.isEmpty()
@@ -60,10 +94,56 @@ int main(int argc, char** argv) {
                                QStringLiteral("/.cache/kysearch/daemon.sock")
                          : xdg + QStringLiteral("/kysearch.sock"))
                   : p.value(socketOpt);
+  if (p.isSet(remoteOpt)) {
+    mo.remote = true;
+  } else if (p.isSet(localOpt)) {
+    mo.remote = false;
+  } else {
+    // 默认自动探测守护进程：在线则自动连入实时模式，否则降级本地快照模式
+    QLocalSocket probe;
+    probe.connectToServer(mo.socket);
+    if (probe.waitForConnected(200)) {
+      probe.disconnectFromServer();
+      mo.remote = true;
+    } else {
+      mo.remote = false;
+    }
+  }
   mo.theme = p.value(themeOpt).isEmpty() ? 0 : p.value(themeOpt).toInt();
   mo.selectRow = p.value(selOpt).isEmpty() ? -1 : p.value(selOpt).toInt();
 
   MainWindow w(mo);
+
+  // 单实例本地 socket（供 --toggle 跨进程唤醒/隐藏窗口）
+  QLocalServer instanceServer;
+  bool instanceListening = false;
+  if (p.value(shotOpt).isEmpty()) {
+    QLocalSocket probe;
+    probe.connectToServer(guiSock);
+    if (probe.waitForConnected(100)) {
+      probe.disconnectFromServer();
+    } else {
+      QLocalServer::removeServer(guiSock);
+      if (instanceServer.listen(guiSock)) {
+        instanceListening = true;
+        QObject::connect(&instanceServer, &QLocalServer::newConnection, &w,
+                         [&instanceServer, &w] {
+                           while (QLocalSocket* c =
+                                      instanceServer.nextPendingConnection()) {
+                             QObject::connect(c, &QLocalSocket::readyRead, &w,
+                                              [c, &w] {
+                                                const QByteArray data = c->readAll();
+                                                if (data.contains("TOGGLE"))
+                                                  w.toggleVisibility();
+                                              });
+                             QObject::connect(c, &QLocalSocket::disconnected, c,
+                                              &QLocalSocket::deleteLater);
+                           }
+                         });
+      }
+    }
+  }
+
   if (!p.value(queryOpt).isEmpty()) w.setQueryForTest(p.value(queryOpt));
   w.show();
   if (mo.selectRow >= 0)
@@ -79,7 +159,7 @@ int main(int argc, char** argv) {
 
   if (!p.value(shotOpt).isEmpty()) {
     const QString out = p.value(shotOpt);
-    QTimer::singleShot(700, &w, [&w, out, &app] {
+    QTimer::singleShot(900, &w, [&w, out, &app] {
       // 全屏抓取（Xvfb 下可含模态对话框）；无屏环境退回窗口抓取
       QPixmap pm;
       if (QScreen* sc = QApplication::primaryScreen()) pm = sc->grabWindow(0);
@@ -88,5 +168,10 @@ int main(int argc, char** argv) {
       app.quit();
     });
   }
-  return app.exec();
+  const int rc = app.exec();
+  if (instanceListening) {
+    instanceServer.close();
+    QLocalServer::removeServer(guiSock);
+  }
+  return rc;
 }

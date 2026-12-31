@@ -8,18 +8,42 @@
 #include <X11/Xlib.h>
 #include <X11/XKBlib.h>
 #include <X11/keysym.h>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
-GlobalHotkey::GlobalHotkey(QObject* parent) : QThread(parent) {}
+GlobalHotkey::GlobalHotkey(QObject* parent) : QThread(parent) {
+#if KYSEARCH_HAVE_X11
+  if (::pipe2(stop_pipe_, O_NONBLOCK | O_CLOEXEC) != 0) {
+    stop_pipe_[0] = stop_pipe_[1] = -1;
+  }
+#endif
+}
+
+void GlobalHotkey::stop() {
+  stop_ = true;
+#if KYSEARCH_HAVE_X11
+  if (stop_pipe_[1] >= 0) {
+    char b = 1;
+    ssize_t r = ::write(stop_pipe_[1], &b, 1);
+    (void)r;
+  }
+#endif
+}
 
 GlobalHotkey::~GlobalHotkey() {
-  stop_ = true;
+  stop();
   // 分段等待：超时仍存活则继续等（QThread 析构运行中的线程会崩溃，
   // 原一次性 wait(1500) 失败后直接析构属 UB）
   for (int i = 0; i < 30 && isRunning(); ++i) wait(500);
+#if KYSEARCH_HAVE_X11
+  if (stop_pipe_[0] >= 0) { ::close(stop_pipe_[0]); stop_pipe_[0] = -1; }
+  if (stop_pipe_[1] >= 0) { ::close(stop_pipe_[1]); stop_pipe_[1] = -1; }
+#endif
 }
 
 void GlobalHotkey::run() {
@@ -63,8 +87,9 @@ void GlobalHotkey::run() {
     XCloseDisplay(d);
     return;
   }
+  const int xfd = ConnectionNumber(d);
   while (!stop_) {
-    if (XPending(d)) {
+    while (XPending(d)) {
       XEvent ev;
       XNextEvent(d, &ev);
       if (getenv("KYSEARCH_HOTKEY_DEBUG"))
@@ -75,9 +100,15 @@ void GlobalHotkey::run() {
           (unsigned)ev.xkey.keycode == (unsigned)kc &&
           (ev.xkey.state & ControlMask) && (ev.xkey.state & Mod1Mask))
         emit activated();
-    } else {
-      usleep(100000);  // 100ms 轮询，保证 stop_ 可及时退出
     }
+    if (stop_) break;
+    // 用 poll 同时监听 X11 连接与 stop_pipe_：零空转休眠，stop() 瞬时唤醒
+    struct pollfd pfds[2];
+    nfds_t nfds = 0;
+    pfds[nfds++] = {xfd, POLLIN, 0};
+    if (stop_pipe_[0] >= 0) pfds[nfds++] = {stop_pipe_[0], POLLIN, 0};
+    int rc = ::poll(pfds, nfds, stop_pipe_[0] >= 0 ? -1 : 200);
+    if (rc < 0 && errno != EINTR) break;
   }
   for (unsigned ex : extras) XUngrabKey(d, kc, mod | ex, root);
   XCloseDisplay(d);

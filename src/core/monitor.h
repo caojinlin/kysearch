@@ -8,6 +8,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
@@ -51,6 +52,9 @@ class Monitor {
   MonitorLevel level() const { return level_.load(); }
   void rescan_now();  // 异步请求一次对账重扫
   size_t last_applied() const { return last_applied_.load(); }
+  void add_root(const std::string& root);
+  void remove_root(const std::string& root);
+  std::vector<std::string> current_roots() const;
 
  private:
   void run_event_loop();
@@ -76,7 +80,8 @@ class Monitor {
   std::thread event_thread_, rescan_thread_;
   int fan_fd_ = -1;
   int inotify_fd_ = -1;
-  int mount_fd_ = -1;
+  std::unordered_map<uint64_t, int> fsid2mountfd_;
+  std::unordered_map<std::string, uint64_t> root2fsid_;
   int stop_pipe_[2] = {-1, -1};
   std::unordered_map<int, std::string> wd2dir_;
   std::mutex pending_mtx_;
@@ -91,6 +96,8 @@ class Monitor {
   // 并发读写；stop() 亦可能被并发调用（重复 join 属 UB）——各自加锁
   std::mutex watch_mtx_;
   std::mutex stop_mtx_;
+  mutable std::mutex roots_mtx_;
+  std::mutex fan_mtx_;
   size_t watches_ok_ = 0, watches_fail_ = 0;
 };
 

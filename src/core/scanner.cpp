@@ -1,5 +1,12 @@
 #include "core/scanner.h"
 
+#ifdef __linux__
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -7,6 +14,7 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 namespace fs = std::filesystem;
@@ -31,6 +39,7 @@ std::string lower(std::string s) {
   return s;
 }
 
+#ifndef __linux__
 // libstdc++ 的 file_clock 纪元不是 unix epoch（差 6437454000 秒，表现为年份回到 1822）。
 // 启动时用两个时钟的 now() 差值标定偏移，可移植且不依赖实现细节。
 std::int64_t mtime_of(const fs::directory_entry& de) {
@@ -48,6 +57,7 @@ std::int64_t mtime_of(const fs::directory_entry& de) {
   }();
   return duration_cast<seconds>(t.time_since_epoch()).count() + epoch_offset;
 }
+#endif
 
 }  // namespace
 
@@ -63,13 +73,15 @@ void Scanner::run(const ScanOptions& opt) {
   std::atomic<size_t> nfiles{0}, ndirs{0};
   std::atomic<size_t> last_report{0};  // 多 worker 并发读改写（原裸 size_t 为数据竞争）
 
-  // 根目录统一成绝对路径（展示与路径搜索才稳定）
+  // 根目录统一成绝对路径（展示与路径搜索才稳定，去除非根末尾 '/'）
   std::vector<std::string> roots;
   for (const auto& r : opt.roots) {
     std::error_code ec;
     fs::path abs = fs::absolute(fs::path(r), ec);
     if (ec) continue;
-    roots.push_back(abs.lexically_normal().string());
+    std::string s = abs.lexically_normal().string();
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    roots.push_back(std::move(s));
   }
   if (roots.empty()) {
     // 空根也必须 finalize：search() 在未 finalize 时返回空，
@@ -83,7 +95,7 @@ void Scanner::run(const ScanOptions& opt) {
     pending++;
   }
 
-  auto excluded = [&opt](const std::string& name) {
+  auto excluded = [&opt](std::string_view name) {
     for (const auto& x : opt.exclude_names)
       if (name == x) return true;
     return false;
@@ -108,12 +120,11 @@ void Scanner::run(const ScanOptions& opt) {
   auto worker = [&] {
     std::vector<RawRecord> batch;
     batch.reserve(512);
-    auto push = [&](const fs::path& p, u64 size, std::int64_t mt, EntryType t) {
-      std::string op = p.string();
-      std::string ln = op.substr(op.find_last_of('/') + 1);
+    auto push_entry = [&](std::string op, std::string name, u64 size,
+                          std::int64_t mt, EntryType t) {
       std::string pn;
-      if (opt.pinyin_fn) pn = opt.pinyin_fn(ln);  // 拼音键基于原始文件名
-      ln = lower(std::move(ln));                  // lname 统一小写
+      if (opt.pinyin_fn) pn = opt.pinyin_fn(name);  // 拼音键基于原始文件名
+      std::string ln = lower(std::move(name));      // lname 统一小写
       batch.push_back(
           RawRecord{std::move(op), std::move(ln), std::move(pn), size, mt, t});
     };
@@ -127,6 +138,67 @@ void Scanner::run(const ScanOptions& opt) {
         dir = std::move(queue.front());
         queue.pop_front();
       }
+#ifdef __linux__
+      int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (dfd >= 0) {
+        DIR* dp = ::fdopendir(dfd);
+        if (!dp) {
+          ::close(dfd);
+        } else {
+          const bool is_root = (dir.size() == 1 && dir[0] == '/');
+          while (struct dirent* ent = ::readdir(dp)) {
+            const char* dname = ent->d_name;
+            if (dname[0] == '.' &&
+                (dname[1] == '\0' || (dname[1] == '.' && dname[2] == '\0')))
+              continue;
+            if (ent->d_type == DT_LNK) continue;  // 跳过符号链接：防环、零 stat
+            if (ent->d_type != DT_DIR && ent->d_type != DT_REG &&
+                ent->d_type != DT_UNKNOWN)
+              continue;
+            struct stat st{};
+            if (::fstatat(dfd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+            if (S_ISLNK(st.st_mode)) continue;
+            const std::int64_t mt = (std::int64_t)st.st_mtim.tv_sec;
+            if (S_ISDIR(st.st_mode)) {
+              ndirs++;
+              std::string name(dname);
+              std::string op;
+              op.reserve(dir.size() + 1 + name.size());
+              if (!is_root) op += dir;
+              op += '/';
+              op += name;
+              const bool descend = !excluded(name);
+              std::string sub_dir;
+              if (descend) sub_dir = op;
+              push_entry(std::move(op), std::move(name), 0, mt, EntryType::Dir);
+              if (descend) {
+                // 入队与 pending++ 同锁：锁外自增存在被并发 pending-- 抢先
+                // 减到 0/下溢的窗口（worker 提前退出乃至永久等待）
+                {
+                  std::lock_guard<std::mutex> lk(qmtx);
+                  queue.push_back(std::move(sub_dir));
+                  pending++;
+                }
+                cv.notify_one();
+              }
+            } else if (S_ISREG(st.st_mode)) {
+              nfiles++;
+              std::string name(dname);
+              std::string op;
+              op.reserve(dir.size() + 1 + name.size());
+              if (!is_root) op += dir;
+              op += '/';
+              op += name;
+              push_entry(std::move(op), std::move(name), (u64)st.st_size, mt,
+                         EntryType::File);
+            }
+            if (batch.size() >= 512) flush(batch);
+            if (opt.cancel && opt.cancel->load()) break;  // 取消：尽快收尾
+          }
+          ::closedir(dp);
+        }
+      }
+#else
       std::error_code it_ec;
       fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied,
                                 it_ec);
@@ -135,13 +207,17 @@ void Scanner::run(const ScanOptions& opt) {
         if (it->is_symlink(e2)) continue;  // 跳过符号链接：防环、防重复
         if (it->is_directory(e2)) {
           ndirs++;
-          push(it->path(), 0, mtime_of(*it), EntryType::Dir);
-          if (!excluded(it->path().filename().string())) {
-            // 入队与 pending++ 同锁：锁外自增存在被并发 pending-- 抢先
-            // 减到 0/下溢的窗口（worker 提前退出乃至永久等待）
+          std::string op = it->path().string();
+          std::string name = it->path().filename().string();
+          const bool descend = !excluded(name);
+          std::string sub_dir;
+          if (descend) sub_dir = op;
+          push_entry(std::move(op), std::move(name), 0, mtime_of(*it),
+                     EntryType::Dir);
+          if (descend) {
             {
               std::lock_guard<std::mutex> lk(qmtx);
-              queue.push_back(it->path().string());
+              queue.push_back(std::move(sub_dir));
               pending++;
             }
             cv.notify_one();
@@ -151,11 +227,15 @@ void Scanner::run(const ScanOptions& opt) {
           std::error_code se;
           u64 sz = it->file_size(se);
           if (se) sz = 0;
-          push(it->path(), sz, mtime_of(*it), EntryType::File);
+          std::string op = it->path().string();
+          std::string name = it->path().filename().string();
+          push_entry(std::move(op), std::move(name), sz, mtime_of(*it),
+                     EntryType::File);
         }
         if (batch.size() >= 512) flush(batch);
         if (opt.cancel && opt.cancel->load()) break;  // 取消：尽快收尾
       }
+#endif
       flush(batch);
       {  // 出队计数与判定同锁（notify 可在锁外）
         std::lock_guard<std::mutex> lk(qmtx);

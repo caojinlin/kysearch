@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(kysearch VERSION 0.1.0 LANGUAGES CXX)
+project(kysearch VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -66,6 +66,7 @@ if(KYSEARCH_SQLITE_FOUND)
 endif()
 add_library(kysearch_core STATIC ${KYSEARCH_CORE_SRC})
 target_include_directories(kysearch_core PUBLIC src)
+target_compile_definitions(kysearch_core PUBLIC KYSEARCH_VERSION_STR="${PROJECT_VERSION}")
 # scanner/monitor 用 std::thread：老 glibc（focal/麒麟 2.31）需显式 -lpthread，
 # 新 glibc（≥2.34）已并入 libc——统一 Threads::Threads 两边兼容
 find_package(Threads REQUIRED)
@@ -97,7 +98,6 @@ endif()
 
 # ============ CLI ============
 add_executable(kysearch-cli src/cli/main.cpp)
-target_compile_definitions(kysearch-cli PRIVATE KYSEARCH_VERSION_STR="0.1.0")
 target_link_libraries(kysearch-cli PRIVATE kysearch_core)
 
 # ============ GUI（无 Qt 环境时自动跳过，只构建 CLI） ============

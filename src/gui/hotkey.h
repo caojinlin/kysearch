@@ -12,7 +12,7 @@ class GlobalHotkey : public QThread {
   ~GlobalHotkey() override;
 
   void run() override;
-  void stop() { stop_ = true; }
+  void stop();
 
  signals:
   void activated();   // 热键按下（工作线程发出，队列送达接收方）
@@ -20,4 +20,5 @@ class GlobalHotkey : public QThread {
 
  private:
   std::atomic<bool> stop_{false};  // 跨线程读写：原子量（原裸 bool 为数据竞争）
+  int stop_pipe_[2] = {-1, -1};    // 唤醒 poll 的自管道（零空转退出）
 };

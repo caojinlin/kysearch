@@ -1,7 +1,9 @@
 // 核心引擎单元测试 v2：扫描计数 / 搜索模式 / 过滤器语法 / 正则 / 增量更新 / 快照往返
+#include <algorithm>
 #include <cstdio>
 #include <csignal>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -11,6 +13,9 @@
 #include "core/pinyin.h"
 #include "core/fsutil.h"
 #include "core/scanner.h"
+#ifdef KYSEARCH_HAVE_SQLITE
+#include "core/textindex.h"
+#endif
 
 namespace fs = std::filesystem;
 using kysearch::FileIndex;
@@ -258,6 +263,212 @@ int main() {
     CHECK(fs::exists(trash_base / "info" / "待删除文件.txt.trashinfo"));
     // 不存在的文件报错
     CHECK(!kysearch::trash_move(victim.string(), &err, trash_base.string()));
+  }
+
+  // ---- P1-1: TextIndex::want_file 大写扩展名 ----
+#ifdef KYSEARCH_HAVE_SQLITE
+  {
+    CHECK(kysearch::TextIndex::want_file("/tmp/A.TXT", 1024, 100));
+    CHECK(kysearch::TextIndex::want_file("/tmp/README.MD", 1024, 100));
+    CHECK(kysearch::TextIndex::want_file("/tmp/NOTE.LOG", 1024, 100));
+    CHECK(!kysearch::TextIndex::want_file("/tmp/app.exe", 1024, 100));
+    CHECK(!kysearch::TextIndex::want_file("/tmp/A.TXT", 1024, 2048));
+  }
+#endif
+
+  // ---- P1-3: snapshot_row 越界保护 ----
+  {
+    kysearch::u64 sz = 0;
+    std::int64_t mt = 0;
+    kysearch::EntryType ty = kysearch::EntryType::File;
+    std::string op;
+    CHECK(idx.snapshot_row(0, sz, mt, ty, op));
+    CHECK(!op.empty());
+    CHECK(!idx.snapshot_row((kysearch::u32)idx.entry_count(), sz, mt, ty, op));
+    CHECK(!idx.snapshot_row(kysearch::kNone, sz, mt, ty, op));
+  }
+
+  // ---- P1-4: Linux 路径大小写敏感唯一键（同目录 Readme.md 与 README.md 共存）----
+  {
+    std::string p1 = (base / "A/Readme.md").string();
+    std::string p2 = (base / "A/README.md").string();
+    size_t before = idx.alive_count();
+    idx.upsert(p1, 111, 1000, kysearch::EntryType::File);
+    idx.upsert(p2, 222, 2000, kysearch::EntryType::File);
+    CHECK(idx.alive_count() == before + 2);
+    kysearch::u32 i1 = idx.find_by_path(p1);
+    kysearch::u32 i2 = idx.find_by_path(p2);
+    CHECK(i1 != kysearch::kNone && i2 != kysearch::kNone && i1 != i2);
+    CHECK(idx.entry(i1).size == 111);
+    CHECK(idx.entry(i2).size == 222);
+    CHECK(hits(idx, "readme.md") == 2);
+    CHECK(idx.remove_by_path(p1));
+    CHECK(idx.find_by_path(p1) == kysearch::kNone);
+    CHECK(idx.find_by_path(p2) == i2);
+    CHECK(idx.alive_count() == before + 1);
+    CHECK(idx.remove_by_path(p2));
+    CHECK(idx.find_by_path(p2) == kysearch::kNone);
+    CHECK(idx.alive_count() == before);
+  }
+
+  // ---- P1-6: FileIndex::sort_entries 多列排序 ----
+  {
+    std::vector<kysearch::u32> r;
+    idx.search(kysearch::parse_query("", {}), r);
+    CHECK(r.size() > 2);
+
+    // Size 降序：最大文件 (2048B data.bin) 排第一
+    idx.sort_entries(r, kysearch::SortCol::Size, false);
+    for (size_t i = 1; i < r.size(); ++i)
+      CHECK(idx.entry(r[i - 1]).size >= idx.entry(r[i]).size);
+    CHECK(idx.entry(r[0]).size == 2048);
+
+    // Name 升序
+    idx.sort_entries(r, kysearch::SortCol::Name, true);
+    for (size_t i = 1; i < r.size(); ++i)
+      CHECK(idx.lname(r[i - 1]) <= idx.lname(r[i]));
+
+    // Name 降序
+    idx.sort_entries(r, kysearch::SortCol::Name, false);
+    for (size_t i = 1; i < r.size(); ++i)
+      CHECK(idx.lname(r[i - 1]) >= idx.lname(r[i]));
+
+    // Path 升序 / 降序
+    idx.sort_entries(r, kysearch::SortCol::Path, true);
+    for (size_t i = 1; i < r.size(); ++i)
+      CHECK(idx.opath(r[i - 1]) <= idx.opath(r[i]));
+    idx.sort_entries(r, kysearch::SortCol::Path, false);
+    for (size_t i = 1; i < r.size(); ++i)
+      CHECK(idx.opath(r[i - 1]) >= idx.opath(r[i]));
+  }
+
+  // ---- P2-3: pinyin_normalize 模糊音归一化 ----
+  {
+    CHECK(kysearch::pinyin_normalize("zhineng") == "zineng");
+    CHECK(kysearch::pinyin_normalize("zhileng") == "zineng");
+    CHECK(kysearch::pinyin_normalize("yinhang") == "yinfang");
+    CHECK(kysearch::pinyin_normalize("ceshi") == "cesi");
+    CHECK(kysearch::pinyin_normalize("ShouJi") == "souji");
+    // 短词模糊查询（如 zh -> z，norm 长度 < 2 回退路径）
+    CHECK(hits(idx, "zh") >= 1);
+  }
+
+  // ---- P2-1/P2-2: parent_id 乱序 add + finalize 解析 + v5 快照拒绝旧版 KYS4 ----
+  {
+    FileIndex ooo;
+    // 子文件先于父目录加入，模拟多线程扫描乱序
+    kysearch::u32 c1 = ooo.add("child.txt", "/tmp/ooo/Sub/child.txt", "", 42, 100,
+                               kysearch::EntryType::File);
+    kysearch::u32 d1 = ooo.add("sub", "/tmp/ooo/Sub", "", 0, 100,
+                               kysearch::EntryType::Dir);
+    ooo.finalize();
+    CHECK(ooo.build_path(c1) == "/tmp/ooo/Sub/child.txt");
+    CHECK(ooo.build_path(d1) == "/tmp/ooo/Sub");
+    CHECK(ooo.name(c1) == "child.txt");
+    CHECK(ooo.name(d1) == "Sub");
+    CHECK(ooo.find_by_path("/tmp/ooo/Sub/child.txt") == c1);
+    CHECK(ooo.find_by_path("/tmp/ooo/Sub") == d1);
+    // 大小写敏感前缀删除：不误删 /tmp/ooo/Sub
+    CHECK(ooo.remove_by_path_prefix("/tmp/ooo/sub") == 0);
+    CHECK(ooo.remove_by_path_prefix("/tmp/ooo/Sub") == 1);
+    CHECK(!ooo.alive(c1));
+    CHECK(ooo.alive(d1));
+
+    // v5 快照往返
+    fs::path db5 = base / "snap_v5.bin";
+    CHECK(ooo.save(db5.string()));
+    FileIndex ooo2;
+    CHECK(FileIndex::load(db5.string(), ooo2));
+    CHECK(ooo2.build_path(d1) == "/tmp/ooo/Sub");
+    CHECK(ooo2.alive_count() == 1);
+
+    // 旧版 v4 快照必须返回 false 触发自动重建
+    fs::path db4 = base / "snap_v4.bin";
+    {
+      std::ofstream f4(db4, std::ios::binary);
+      const char hdr[16] = {'K', 'Y', 'S', '4', 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+      f4.write(hdr, sizeof hdr);
+    }
+    FileIndex old_out;
+    CHECK(!FileIndex::load(db4.string(), old_out));
+  }
+
+  // ---- P3-2: 相关性排序（精确 > 前缀 > 子串 > 拼音全拼 > 拼音首字母）----
+  {
+    FileIndex rel;
+    rel.add("xx_test_yy.txt", "/r/xx_test_yy.txt", "", 1, 100, kysearch::EntryType::File);
+    rel.add("test_prefix.txt", "/r/test_prefix.txt", "", 1, 100, kysearch::EntryType::File);
+    rel.add("test", "/r/test", "", 1, 100, kysearch::EntryType::File);
+    rel.add("测首.txt", "/r/测首.txt", kysearch::pinyin_key("测首.txt"), 1, 100, kysearch::EntryType::File);
+    rel.add("测试.txt", "/r/测试.txt", kysearch::pinyin_key("测试.txt"), 1, 100, kysearch::EntryType::File);
+    rel.finalize();
+
+    std::vector<kysearch::u32> r;
+    rel.search(kysearch::parse_query("test", {}), r);
+    CHECK(r.size() == 3);
+    CHECK(rel.name(r[0]) == "test");             // 精确 (100)
+    CHECK(rel.name(r[1]) == "test_prefix.txt");  // 前缀 (80)
+    CHECK(rel.name(r[2]) == "xx_test_yy.txt");   // 子串 (60)
+
+    // 拼音全拼 > 首字母：新增 "cs_full.txt" (前缀 80), "测试.txt" (首字母 cs 20), "草.txt" 等
+    FileIndex pyrel;
+    pyrel.add("x_bg.txt", "/p/x_bg.txt", "", 1, 100, kysearch::EntryType::File);          // 子串 (60)
+    pyrel.add("报告.txt", "/p/报告.txt", kysearch::pinyin_key("报告.txt"), 1, 100, kysearch::EntryType::File); // 首字母 bg (20)
+    pyrel.add("宝.txt", "/p/宝.txt", kysearch::pinyin_key("宝.txt"), 1, 100, kysearch::EntryType::File);
+    pyrel.add("包钢.txt", "/p/包钢.txt", kysearch::pinyin_key("包钢.txt"), 1, 100, kysearch::EntryType::File);
+    pyrel.add("bg", "/p/bg", "", 1, 100, kysearch::EntryType::File);                      // 精确 (100)
+    pyrel.add("bg_doc.txt", "/p/bg_doc.txt", "", 1, 100, kysearch::EntryType::File);      // 前缀 (80)
+    pyrel.finalize();
+    pyrel.search(kysearch::parse_query("bg", {}), r);
+    CHECK(r.size() >= 4);
+    CHECK(pyrel.name(r[0]) == "bg");          // 精确 (100)
+    CHECK(pyrel.name(r[1]) == "bg_doc.txt");  // 前缀 (80)
+    CHECK(pyrel.name(r[2]) == "x_bg.txt");    // 子串 (60)
+    // 全拼 > 首字母：查 "baogao" vs "bg" — 用同一词 "shi" 同时命中全拼("诗.txt"->si)与首字母("上海意.txt"->sfy? 改用 "da" 命中 "大.txt"(全拼da) vs "大安.txt"(首字母da))
+    FileIndex py2;
+    py2.add("大安.txt", "/q/大安.txt", kysearch::pinyin_key("大安.txt"), 1, 100, kysearch::EntryType::File); // full: daan.txt (含da!), 换 "德安.txt" -> dean.txt / da.txt
+    py2.clear();
+    py2.add("德安.txt", "/q/德安.txt", kysearch::pinyin_key("德安.txt"), 1, 100, kysearch::EntryType::File); // full: dean.txt, init: da.txt (首字母 20)
+    py2.add("大方.txt", "/q/大方.txt", kysearch::pinyin_key("大方.txt"), 1, 100, kysearch::EntryType::File); // full: dafang.txt (全拼 40), init: df.txt
+    py2.finalize();
+    py2.search(kysearch::parse_query("da", {}), r);
+    CHECK(r.size() == 2);
+    CHECK(py2.name(r[0]) == "大方.txt");  // 全拼 (40)
+    CHECK(py2.name(r[1]) == "德安.txt");  // 首字母 (20)
+  }
+
+  // ---- P3-3: 通配符 (* / ?) 与过滤别名 (file: / folder: / dir:) ----
+  {
+    CHECK(hits(idx, "*.txt") == 4);            // abc.txt + 报告_2024.txt + Readme.TXT + 银行.txt
+    CHECK(hits(idx, "abc.*") == 1);            // abc.txt
+    CHECK(hits(idx, "??_2024.txt") == 1);      // 报告_2024.txt
+    CHECK(hits(idx, "???.txt") == 1);          // abc.txt
+    CHECK(hits(idx, "folder:") == 6);          // 6 个目录
+    CHECK(hits(idx, "dir:") == 6);             // 6 个目录
+    CHECK(hits(idx, "file:") == 10);           // 9 原文件 + 1 zzz新文件.log
+    CHECK(hits(idx, "folder:nested") == 1);    // nested 目录
+    CHECK(hits(idx, "file:*.bin") == 2);       // 智能设备.bin + data.bin
+  }
+
+  // ---- Review P1 #2: 增量缓存不误伤通配符与全字连续输入 ----
+  {
+    idx.cache_reset();
+    CHECK(hits(idx, "*.t") == 0);
+    CHECK(hits(idx, "*.txt") == 4);
+    idx.cache_reset();
+    CHECK(hits(idx, "rep", ww) == 0);
+    CHECK(hits(idx, "report", ww) == 1);
+  }
+
+  // ---- Review P2 #6: upsert 已有目录后未 finalize 即 save/load，子树搜索仍完整 ----
+  {
+    std::string nested_dir = (base / "D/nested").string();
+    idx.upsert(nested_dir, 0, std::time(nullptr), kysearch::EntryType::Dir);
+    fs::path db_dir = base / "snap_dir_upsert.bin";
+    CHECK(idx.save(db_dir.string()));
+    FileIndex idx_reloaded;
+    CHECK(FileIndex::load(db_dir.string(), idx_reloaded));
+    CHECK(hits(idx_reloaded, "nested", pm) == 4);
   }
 
   fs::remove_all(base, ec);
