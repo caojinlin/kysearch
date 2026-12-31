@@ -1188,12 +1188,39 @@ void MainWindow::onReturnPressed() { saveHistory(searchEdit_->text()); }
 void MainWindow::tryLoadDbOrScan() {
   if (QFile::exists(opt_.dbPath) &&
       kysearch::FileIndex::load(opt_.dbPath.toStdString(), index_)) {
-    model_->setIndex(&index_);
-    leftStatus_->setText(
-        tr("● 索引就绪：%1 项（快照模式；启动 kysearchd 可获得实时索引）")
-            .arg((qulonglong)index_.alive_count()));
-    runSearch();
-    return;
+    // 校验快照根目录是否与本地设置一致，若用户在设置页增删了根目录则立即重扫
+    QSettings st;
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
+    const auto skipEmpty = Qt::SkipEmptyParts;
+#else
+    const auto skipEmpty = QString::SkipEmptyParts;
+#endif
+    const QStringList cfgRoots = st.value("roots").toString().split(',', skipEmpty);
+    bool match = true;
+    if (!cfgRoots.isEmpty()) {
+      auto norm = [](std::vector<std::string> v) {
+        for (auto& s : v) {
+          while (s.size() > 1 && s.back() == '/') s.pop_back();
+          for (char& c : s)
+            if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        }
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+        return v;
+      };
+      std::vector<std::string> want;
+      for (const QString& r : cfgRoots) want.push_back(r.trimmed().toStdString());
+      match = (norm(index_.roots()) == norm(want));
+    }
+    if (match) {
+      model_->setIndex(&index_);
+      leftStatus_->setText(
+          tr("● 索引就绪：%1 项（快照模式；启动 kysearchd 可获得实时索引）")
+              .arg((qulonglong)index_.alive_count()));
+      runSearch();
+      return;
+    }
+    index_.clear();
   }
   startScan();
 }
@@ -1224,9 +1251,31 @@ void MainWindow::startScan() {
   scanCancel_ = false;
   searchEdit_->setEnabled(false);
   leftStatus_->setText(tr("⟳ 正在建立索引…"));
-  scanThread_ = std::thread([this] {
+  // 本地模式优先读取设置页配置的多根目录与排除目录，空则回退到 opt_.root
+  std::vector<std::string> scanRoots;
+  std::vector<std::string> scanExcludes;
+  {
+    QSettings st;
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
+    const auto skipEmpty = Qt::SkipEmptyParts;
+#else
+    const auto skipEmpty = QString::SkipEmptyParts;
+#endif
+    for (const QString& r : st.value("roots").toString().split(',', skipEmpty)) {
+      const QString t = r.trimmed();
+      if (!t.isEmpty()) scanRoots.push_back(t.toStdString());
+    }
+    for (const QString& x : st.value("exclude").toString().split(',', skipEmpty)) {
+      const QString t = x.trimmed();
+      if (!t.isEmpty()) scanExcludes.push_back(t.toStdString());
+    }
+  }
+  if (scanRoots.empty()) scanRoots.push_back(opt_.root.toStdString());
+  scanThread_ = std::thread([this, scanRoots = std::move(scanRoots),
+                             scanExcludes = std::move(scanExcludes)] {
     kysearch::ScanOptions sopt;
-    sopt.roots = {opt_.root.toStdString()};
+    sopt.roots = scanRoots;
+    if (!scanExcludes.empty()) sopt.exclude_names = scanExcludes;
     sopt.pinyin_fn = kysearch::pinyin_key;
     sopt.cancel = &scanCancel_;  // 退出时尽快收尾，避免 join 挂住进程
     sopt.progress = [this](size_t f, size_t d) {
@@ -2012,6 +2061,9 @@ void MainWindow::openSettings() {
                             {QStringLiteral("--user"), QStringLiteral("restart"),
                              QStringLiteral("kysearch")});
     leftStatus_->setText(tr("✓ 设置已保存，守护进程重启中（界面将自动重连）"));
+  } else if (!opt_.remote) {
+    leftStatus_->setText(tr("✓ 设置已保存，正在按新根目录重建本地索引…"));
+    rebuildIndex();
   } else {
     leftStatus_->setText(
         tr("✓ 设置已保存（手动运行的守护进程需重启后生效）"));

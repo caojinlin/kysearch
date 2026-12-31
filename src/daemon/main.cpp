@@ -20,6 +20,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -591,16 +592,36 @@ int main(int argc, char** argv) {
 
   kysearch::FileIndex idx;
   auto t_start = std::chrono::steady_clock::now();
-  if (std::filesystem::exists(db) && kysearch::FileIndex::load(db, idx)) {
+  auto roots_match = [&](const std::vector<std::string>& snap_roots) {
+    auto norm = [](std::vector<std::string> v) {
+      for (auto& s : v) {
+        while (s.size() > 1 && s.back() == '/') s.pop_back();
+        for (char& c : s)
+          if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+      }
+      std::sort(v.begin(), v.end());
+      v.erase(std::unique(v.begin(), v.end()), v.end());
+      return v;
+    };
+    return norm(snap_roots) == norm(roots);
+  };
+  bool loaded = std::filesystem::exists(db) && kysearch::FileIndex::load(db, idx);
+  if (loaded && !roots_match(idx.roots())) {
+    if (!quiet) logline("配置根目录与快照不一致，丢弃旧快照并重新全量扫描…");
+    idx.clear();
+    loaded = false;
+  }
+  if (loaded) {
     double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_start)
                     .count();
     if (!quiet) logline("快照热载 %zu 项 (%.1f ms)", idx.alive_count(), ms);
   } else {
-    if (!quiet) logline("无快照，开始全量扫描 %s …", roots[0].c_str());
+    if (!quiet) logline("无有效快照，开始全量扫描 %zu 个根目录（首个：%s）…",
+                        roots.size(), roots[0].c_str());
     kysearch::ScanOptions so;
     so.roots = roots;
-    so.exclude_names = exclude_names;
+    if (!exclude_names.empty()) so.exclude_names = exclude_names;
     so.pinyin_fn = kysearch::pinyin_key;  // 中文拼音索引
     kysearch::Scanner sc(idx);
     sc.run(so);

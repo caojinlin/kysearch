@@ -648,7 +648,7 @@ void Monitor::run_rescan() {
       std::string norm = normalize_root(r);
       if (!norm.empty()) roots.push_back(std::move(norm));
     }
-    if (idx_.roots().empty() && !roots.empty()) idx_.set_roots(roots);
+    if (!roots.empty()) idx_.set_roots(roots);
 
     // 增量流式对账：仅维护 entry_count 字节的 seen 位图（百万条约 1MB），
     // 避免常规对账期间构建第二份完整 FileIndex 造成双倍内存峰值与 OOM。
