@@ -1,0 +1,45 @@
+#!/bin/sh
+# kysearch deb postinst：升级/安装后自动刷新桌面缓存、重载并重启用户态守护进程，
+# 并通知运行中的 kysearch-gui 在原桌面会话内原地热重启（免手动重启 GUI）。
+set -e
+
+[ "${1:-}" = "configure" ] || exit 0
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications 2>/dev/null || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -f /usr/share/icons/hicolor 2>/dev/null || true
+fi
+
+# 遍历活跃桌面用户会话（/run/user/<uid>）
+for rdir in /run/user/*; do
+  [ -d "$rdir" ] || continue
+  uid="$(basename "$rdir")"
+  case "$uid" in
+    ''|*[!0-9]*) continue ;;
+  esac
+  user="$(id -nu "$uid" 2>/dev/null || true)"
+  [ -n "$user" ] || continue
+
+  # 1) 若该用户已启用/运行 kysearch 用户服务，重载 unit 并平滑重启守护进程
+  if [ -S "$rdir/bus" ] && command -v systemctl >/dev/null 2>&1; then
+    if su -s /bin/sh "$user" -c \
+        "XDG_RUNTIME_DIR='$rdir' DBUS_SESSION_BUS_ADDRESS='unix:path=$rdir/bus' systemctl --user is-active --quiet kysearch" \
+        2>/dev/null; then
+      su -s /bin/sh "$user" -c \
+        "XDG_RUNTIME_DIR='$rdir' DBUS_SESSION_BUS_ADDRESS='unix:path=$rdir/bus' systemctl --user daemon-reload && systemctl --user restart kysearch" \
+        2>/dev/null || true
+    fi
+  fi
+
+  # 2) 若该用户有运行中的 kysearch-gui，经单实例 socket 发送 REEXEC 原地热重启
+  gsock="$rdir/kysearch-gui.sock"
+  if [ -S "$gsock" ] && command -v python3 >/dev/null 2>&1; then
+    su -s /bin/sh "$user" -c \
+      "python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(1.5); s.connect(sys.argv[1]); s.sendall(b\"REEXEC\\n\"); s.close()' '$gsock'" \
+      2>/dev/null || true
+  fi
+done
+
+exit 0
